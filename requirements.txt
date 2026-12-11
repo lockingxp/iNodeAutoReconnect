@@ -1,0 +1,22 @@
+# iNodeSuite 依赖清单
+# 口令提取模块（password_extract）：仅标准库，无第三方依赖。
+# 自动重连模块（auto_reconnect）：按需安装；缺失时程序只记日志，不会崩溃。
+
+# 托盘图标与菜单（main.py 托盘模式必需）
+pystray>=0.19
+Pillow>=10.0
+
+# GUI 控件探测与 UIA 点击（gui.mode=uia 时必需）
+pywinauto>=0.6.8
+
+# 固定坐标点击（gui.mode=coord）：不再需要第三方包，使用 win_input.py 的原生 SendInput。
+# 注意：iNode 主进程为 High 完整性级别时，Medium 进程须以管理员身份运行，
+# 否则 UIPI 会拦截注入的鼠标事件（装 pyautogui 同样无效）。
+test_live.py --apply 会自动请求提权。
+
+# 图像点击（gui.mode=image 时必需；coord 模式无需安装）
+pyautogui>=0.9.54
+opencv-python>=4.8
+
+# 辅助只读判据：查询 iNode 进程是否存在（可选）
+psutil>=5.9
