@@ -1,0 +1,32 @@
+# iNodeSuite 代码审计规则集
+# 目标：捕获正确性/安全性问题与现代化类型注解，同时保留本项目刻意的设计选择。
+target-version = "py313"
+line-length = 100
+
+[lint]
+select = [
+    "E",    # pycodestyle 错误
+    "F",    # Pyflakes：未使用导入/变量、未定义名
+    "W",    # pycodestyle 警告
+    "I",    # isort：导入顺序
+    "B",    # flake8-bugbear：真实 bug 模式
+    "SIM",  # flake8-simplify：可简化的逻辑
+    "RUF",  # ruff 特有规则
+    "UP",   # pyupgrade：类型注解/语法现代化
+    "PLW",  # pylint warnings：subprocess 等
+    "BLE",  # flake8-blind-except：宽泛捕获（源码已用 noqa 标注意图）
+]
+
+ignore = [
+    # logging 的 % 格式化是惰性的：日志级别关闭时不拼接字符串，优于 f-string。
+    # 改成 f-string 会在每次调用时无条件拼接，属性能倒退，故有意保留。
+    "UP031",
+    # 本工具面向中文用户，注释/文档/字符串大量使用中文标点，
+    # 这三条会把全角字符误报为"歧义 Unicode"，对本项目无意义。
+    "RUF001", "RUF002", "RUF003",
+]
+
+# format 说明：本项目不强制 ruff format。
+# decrypt.py 的 Feistel 位操作、config.ini 校准坐标等采用经过实测确认的
+# 紧凑布局；ruff format 会产生大量无功能收益的重排 diff，故 lint 强制、
+# format 参考。如需格式化，请单独运行 `ruff format` 并重新执行全部自测。
