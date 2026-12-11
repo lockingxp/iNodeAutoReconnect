@@ -1,0 +1,7 @@
+# 行尾铁律：文本一律 LF（检出与提交均保持 LF）
+* text=auto eol=lf
+
+# 二进制
+*.png binary
+*.ico binary
+*.exe binary
