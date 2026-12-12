@@ -478,15 +478,22 @@ class TrayController:
         self._color = "red"
 
     def set_state(self, color: str) -> None:
-        # 状态去重：颜色未变则不重设图标，避免托盘无谓重绘
+        # 状态去重：颜色未变则不重设图标，避免托盘无谓重绘。
+        # 原子性：必须先成功更新图标，再提交 _color。否则 _color 先变、
+        # 图标更新失败（GDI 句柄失效等）时异常被吞，下次同色调用被去重
+        # 跳过，图标永久卡在旧色（初始 red）——即 sticky red 缺陷。
         if color == self._color and self.icon is not None:
             return
-        self._color = color
         if self.icon is not None:
             try:
                 self.icon.icon = make_icon_image(color)
             except Exception as exc:  # noqa: BLE001
-                LOG.debug("更新托盘图标失败: %s", exc)
+                LOG.warning("更新托盘图标失败（保持旧图标 %s，下次重试）: %s",
+                            self._color, exc)
+                return
+        # 图标更新成功（或 icon 尚未创建，由 run() 用 _color 建初始图标）
+        self._color = color
+        LOG.info("托盘图标状态: %s", color)
 
     def _menu(self):
         import pystray  # type: ignore
@@ -650,6 +657,60 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
         stop_event.wait(min(retry if mon.fail_streak else interval, interval))
 
 
+def _icon_dominant(img: object) -> tuple[int, int, int] | None:
+    """取图标非透明且非近白像素的主色，用于诊断三态是否真的变色。"""
+    from collections import Counter
+    im = img.convert("RGBA") if hasattr(img, "convert") else img
+    # Pillow 14+ 弃用 getdata，优先新 API，旧版回退
+    pixels = im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata()
+    px = [(r, g, b) for r, g, b, a in pixels
+          if a > 200 and not (r > 240 and g > 240 and b > 240)]
+    return Counter(px).most_common(1)[0][0] if px else None
+
+
+def _diag_icon() -> int:
+    """诊断托盘图标：打印三态文件主色、缓存对象与当前状态后退出。"""
+    try:
+        from PIL import Image  # noqa: F401  # type: ignore
+    except ImportError:
+        print("PIL 未安装，无法诊断图标")
+        return 1
+    print("--- tray icon diagnostic ---")
+    for state in ("green", "yellow", "red"):
+        p = resource_path(STATE_ICON[state])
+        img = make_icon_image(state)
+        print("[%s] file_exists=%s dominant=%s cached=%s" % (
+            state, p.exists(), _icon_dominant(img), state in _ICON_CACHE))
+    print("说明: green 应接近 (0,247,136)、yellow 接近 (247,239,0)、"
+          "red 接近 (247,42,0)。若状态切换后颜色不变，检查日志中"
+          "「更新托盘图标失败」WARNING。")
+    return 0
+
+
+def _icon_selftest() -> bool:
+    """验证 set_state 原子性：图标更新抛异常时不得提交 _color。"""
+    class _BoomIcon:
+        def __init__(self) -> None:
+            self._img: object = None
+
+        @property
+        def icon(self) -> object:
+            return self._img
+
+        @icon.setter
+        def icon(self, value: object) -> None:
+            raise RuntimeError("simulated GDI failure")
+
+    t = TrayController(None, Path("x.log"), lambda: None, lambda: None)
+    boom = _BoomIcon()
+    t.icon = boom
+    t._color = "red"
+    t.set_state("green")
+    ok = t._color == "red"
+    print("icon-atomicity: %s" % ("PASS" if ok else "FAIL"))
+    return ok
+
+
 def _verify_bundle(cfg: configparser.ConfigParser) -> int:
     """校验单exe资源完整性：配置、目标池、三态图标、随机探测各一次。"""
     checks = []
@@ -698,14 +759,20 @@ def main(argv=None) -> int:
                    help="校验单exe资源：释放配置与池、加载三态图标、随机探测一次后退出")
     p.add_argument("--no-elevate", action="store_true",
                    help="禁用自动 UAC 提权（coord 点击被 UIPI 拦截时需手动以管理员运行）")
+    p.add_argument("--diag-icon", action="store_true",
+                   help="诊断托盘图标：打印三态实际主色与缓存状态后退出")
     p.add_argument(elevation.ELEVATED_FLAG, action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
 
     if args.selftest:
         import gui_probe
         ok = (monitor._selftest() and reconnect._selftest()
-              and elevation._selftest() and gui_probe._selftest())
+              and elevation._selftest() and gui_probe._selftest()
+              and _icon_selftest())
         return 0 if ok else 1
+
+    if args.diag_icon:
+        return _diag_icon()
 
     try:
         cfg = load_config(args.config)
