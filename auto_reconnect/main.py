@@ -634,24 +634,43 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
     retry = max(5.0, cfg.getfloat("probe", "retry_interval", fallback=15.0))
     LOG.info("监测线程启动：随机目标池（ping=%d http=%d） 常规=%.0fs 失败重试=%.0fs",
              len(ping_pool), len(http_pool), interval, retry)
+    # 持续掉线重试调度：monitor._triggered 只在首次判定掉线时让 feed() 返回 True，
+    # 之后即使一直失败也返回 False。若只在 offline 时重连，序列失败后便永不重试
+    # （退避 backoff_delay 算了却没人用）。这里记录下次允许重试的时间戳，
+    # 只要仍判定掉线（status_text == offline）且退避到期，就主动再跑序列。
+    next_retry_at = 0.0
     while not stop_event.is_set():
         offline = mon.feed()
+        is_down = offline or mon.status_text == "offline"
         if gui:
             status_text = ("状态: %s\n暂停: %s\n最近探测: %s" % (
-                "掉线（执行重连中）" if offline else
+                "掉线（执行重连中）" if is_down else
                 {"online": "在线", "degraded": "波动", "offline": "离线"}[mon.status_text],
                 "是" if eng.paused else "否",
                 mon.last_result.summary() if mon.last_result else "-"))
             gui.set_status(status_text)
         if tray and not eng.paused and not offline:
             tray.set_state("green" if mon.status_text == "online" else "yellow")
-        if offline:
-            out = eng.run_sequence(hook)
-            if not out.success:
-                LOG.warning("重连序列未完成：%s（退避 %.0f 秒）",
-                            out.reason, out.backoff_delay)
-                if tray:
-                    tray.set_state("yellow" if not out.paused else "red")
+        if not is_down:
+            # 网络已恢复：清零重试调度，下次掉线可立即重连
+            next_retry_at = 0.0
+        elif not eng.paused:
+            due = not offline and time.monotonic() >= next_retry_at
+            if offline or due:
+                if due:
+                    LOG.info("退避到期，自动重试重连（第 %d 次失败后）",
+                             eng.fail_count)
+                out = eng.run_sequence(hook)
+                if out.success:
+                    next_retry_at = 0.0
+                else:
+                    # 退避至少等 retry_interval，避免退避值异常时高频空转
+                    delay = max(out.backoff_delay, retry)
+                    next_retry_at = time.monotonic() + delay
+                    LOG.warning("重连序列未完成：%s（退避 %.0f 秒后重试）",
+                                out.reason, delay)
+                    if tray:
+                        tray.set_state("yellow" if not out.paused else "red")
         # 双速探测：在线时按 interval 常规巡检（省资源）；
         # 一旦失败按 retry_interval 快速重探，尽快确认掉线并触发重连。
         stop_event.wait(min(retry if mon.fail_streak else interval, interval))
