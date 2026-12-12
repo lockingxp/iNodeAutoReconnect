@@ -97,10 +97,13 @@ python main.py                :: 托盘常驻
 dist\iNodeAutoReconnect.exe                  双击即托盘常驻
 dist\iNodeAutoReconnect.exe --selftest       内置自测（看退出码）
 dist\iNodeAutoReconnect.exe --verify-bundle  资源自检：释放配置/池、加载三态图标、随机探测一次
+dist\iNodeAutoReconnect.exe --diag-icon      图标诊断：打印三态实际主色与缓存状态后退出
 ```
 首次运行会在 exe 同目录释放 `config.ini` 与 `target_pools.json`，之后编辑该 `config.ini` 即可改参数；
 三态图标（`assets/inode_auto_reconnect_{green,yellow,red}.png`）与 ICO 已内嵌，无需外部文件。
 `--verify-bundle` 建议部署后跑一次，退出码 0 表示全部资源就绪。
+若托盘图标颜色不随状态变化（如一直红），先跑 `--diag-icon` 确认三态主色是否正确，
+再查日志中「更新托盘图标失败」WARNING（新版已把该失败从 debug 提升为 warning 并可自动重试）。
 
 托盘图标：网络节点+循环箭头造型（与 iNode 同源但明显区分），采用**整图三色**——
 绿=在线、黄=重连中、红=失败/暂停，三张图标整体变色（非角标）。
@@ -170,4 +173,4 @@ python install_autostart.py --remove --method registry --apply
 
 ## 10. 自测
 
-`python main.py --selftest` 覆盖 22 项：monitor 防抖序列、双目标判据、随机取池、HTTP 优先短路不创建 ping 子进程、缺池回退，reconnect 十三条路径（真掉线两轮、一次成功、退避、暂停、断流首轮/重试/失败、unknown 兜底、状态注入、断开失败），elevation 标记识别/无标记/非 Windows/配置开关。全部使用假回调，不接触生产 iNode，不触发 UAC。
+`python main.py --selftest` 覆盖 23 项：monitor 防抖序列、双目标判据、随机取池、HTTP 优先短路不创建 ping 子进程、缺池回退，reconnect 十三条路径（真掉线两轮、一次成功、退避、暂停、断流首轮/重试/失败、unknown 兜底、状态注入、断开失败），elevation 标记识别/无标记/非 Windows/配置开关。全部使用假回调，不接触生产 iNode，不触发 UAC。
