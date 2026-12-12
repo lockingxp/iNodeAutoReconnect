@@ -12,4 +12,5 @@
 ## 提交身份
 
 - 提交者：yw <yw@localhost>（仓库级本地配置，可按需 `git config user.name/user.email` 修改）。
-- 分支：`main` 承载完整历史；`dev` 供后续开发（遵循 dev 开发、main 保持发布历史的纪律）。
+- 分支：**仅 `main` 单一分支**，后续开发与提交全部在 `main` 上进行（2026-12-12 用户明确要求，覆盖阿构专家默认的 dev 分支纪律）。
+- 2026-12-12 图标 sticky red 修复原在 dev 分支提交（a365f01 / 36c28aa），已快进合并到 main 并删除 dev，历史保持线性无 merge commit。
