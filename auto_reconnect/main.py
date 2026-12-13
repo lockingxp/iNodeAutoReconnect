@@ -35,7 +35,10 @@ sys.path.insert(0, str(BASE_DIR))
 import elevation  # noqa: E402
 import install_autostart  # noqa: E402
 import monitor  # noqa: E402
+import nic_control  # noqa: E402
+import reboot  # noqa: E402
 import reconnect  # noqa: E402
+import recovery  # noqa: E402
 import win_gui  # noqa: E402
 
 LOG = logging.getLogger("inode.main")
@@ -473,6 +476,7 @@ class TrayController:
         self.on_manual = on_manual
         self.on_toggle = on_toggle
         self.on_show = on_show
+        self.on_cancel_reboot = None
         self.gui = gui
         self.icon = None
         self._color = "red"
@@ -503,7 +507,10 @@ class TrayController:
             # default=True：双击托盘图标即触发显示窗口
             items.append(pystray.MenuItem(
                 "显示窗口", lambda _i, _x: self.on_show(), default=True))
-        items.append(pystray.MenuItem("立即重连", lambda _i, _x: self.on_manual()))
+        items.append(pystray.MenuItem("立即恢复", lambda _i, _x: self.on_manual()))
+        if self.on_cancel_reboot is not None:
+            items.append(pystray.MenuItem(
+                "取消重启倒计时", lambda _i, _x: self.on_cancel_reboot()))
         items.append(pystray.MenuItem("查看日志", lambda _i, _x: self._open_log()))
         items.append(pystray.MenuItem("暂停/恢复监测", lambda _i, _x: self.on_toggle()))
         items.append(pystray.MenuItem("退出", lambda _i, _x: self._quit()))
@@ -574,6 +581,48 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
         timeout=cfg.getfloat("probe", "timeout", fallback=3.0),
         ping_pool=ping_pool, http_pool=http_pool,
     )
+    # 新自动主路径：网卡翻转 → 重启看门狗（Portal 会话自助）
+    recovery_enabled = cfg.getboolean("recovery", "enabled", fallback=True)
+    nic_flip_enabled = cfg.getboolean("recovery", "nic_flip_enabled", fallback=True)
+    nic_name = cfg.get("recovery", "nic_name", fallback="").strip()
+    if not nic_name:
+        nic_name = nic_control.choose_interface()
+    dry_run = cfg.getboolean("recovery", "dry_run", fallback=True)
+    countdown = cfg.getfloat("recovery", "countdown_seconds", fallback=180.0)
+    idle_gate = cfg.getfloat("recovery", "idle_gate_minutes", fallback=10.0) * 60.0
+    max_reboots = cfg.getint("recovery", "max_reboots_per_day", fallback=2)
+
+    reboot_ctl = reboot.RebootController(
+        probe_fn=lambda: mon.probe().online,
+        countdown_seconds=countdown,
+        idle_gate_seconds=idle_gate,
+        cooldown_seconds=cfg.getfloat("recovery", "cooldown_minutes",
+                                      fallback=30.0) * 60.0,
+        max_per_day=max_reboots,
+        dry_run=dry_run,
+    )
+
+    def do_nic_flip() -> tuple[bool, str]:
+        if not nic_flip_enabled or not nic_name:
+            return (False, "网卡翻转未启用或未选到网卡")
+        LOG.info("执行网卡翻转: %s", nic_name)
+        return nic_control.flip_interface(
+            nic_name, lambda: mon.probe().online,
+            down_seconds=cfg.getfloat("recovery", "nic_down_seconds", fallback=2.0),
+            dry_run=dry_run,
+        )
+
+    rec = recovery.RecoveryOrchestrator(
+        probe_fn=lambda: mon.probe().online,
+        nic_flip_fn=do_nic_flip,
+        reboot_fn=reboot_ctl.run_countdown,
+        wait_fn=time.sleep,
+        backoff_base=cfg.getfloat("recovery", "backoff_base", fallback=30.0),
+        backoff_max=cfg.getfloat("recovery", "backoff_max", fallback=120.0),
+        max_fail=cfg.getint("recovery", "max_fail", fallback=5),
+    )
+
+    # 旧引擎保留作人工兜底（托盘菜单仍可走 GUI 点击）
     eng = reconnect.ReconnectEngine(
         click_fn=lambda n: click_connect(cfg, n),
         probe_fn=lambda: mon.probe().online,
@@ -594,41 +643,55 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
         if tray:
             if state in ("click1", "wait1", "click2", "wait2",
                          "disconnect", "disconnect_result", "wait_disconnect",
-                         "stale_retry", "path"):
+                         "stale_retry", "path", "nic_flip", "nic_flip_fail",
+                         "reboot_countdown", "backoff"):
                 tray.set_state("yellow")
             elif state in ("success", "state"):
                 tray.set_state("green")
-            elif state in ("error", "paused"):
+            elif state in ("error", "paused", "nic_flip_skip", "reboot_fail"):
                 tray.set_state("red")
+            elif state == "reboot_cancelled":
+                tray.set_state("green")
         if state == "backoff":
-            # 退避等待期间保持黄色，保存日志
             LOG.info("退避: %s", msg)
 
     def manual() -> None:
-        # 托盘菜单回调运行在 pystray 主循环线程；run_sequence 含 20s×2 等待，
+        # 托盘菜单回调运行在 pystray 主循环线程；恢复序列含倒计时等待，
         # 同步执行会卡死托盘（主线程阻塞红线）。投递到独立线程执行。
-        LOG.info("手动触发立即重连（后台线程执行）")
+        LOG.info("手动触发立即恢复（后台线程执行）")
 
         def _run() -> None:
             try:
-                eng.run_sequence(hook)
+                if recovery_enabled:
+                    rec.run_sequence(hook)
+                else:
+                    eng.run_sequence(hook)
             except Exception:
-                LOG.exception("手动重连序列异常")
+                LOG.exception("手动恢复序列异常")
 
-        threading.Thread(target=_run, name="manual-reconnect", daemon=True).start()
+        threading.Thread(target=_run, name="manual-recovery", daemon=True).start()
+
+    def cancel_countdown() -> None:
+        """托盘「取消倒计时」：中止即将执行的整机重启。"""
+        LOG.info("托盘请求取消重启倒计时")
+        reboot_ctl.cancel()
 
     def toggle() -> None:
-        if eng.paused:
+        paused = eng.paused
+        if paused:
             eng.resume()
+            rec.resume()
         else:
             eng.pause()
-        LOG.info("监测状态切换: paused=%s", eng.paused)
+            rec.pause()
+        LOG.info("监测状态切换: paused=%s", not paused)
         if tray:
-            tray.set_state("red" if eng.paused else "green")
+            tray.set_state("red" if not paused else "green")
 
     if tray:
         tray.on_manual = manual
         tray.on_toggle = toggle
+        tray.on_cancel_reboot = cancel_countdown
 
     interval = max(5.0, cfg.getfloat("probe", "interval", fallback=300.0))
     retry = max(5.0, cfg.getfloat("probe", "retry_interval", fallback=15.0))
@@ -658,19 +721,24 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
             due = not offline and time.monotonic() >= next_retry_at
             if offline or due:
                 if due:
-                    LOG.info("退避到期，自动重试重连（第 %d 次失败后）",
-                             eng.fail_count)
-                out = eng.run_sequence(hook)
+                    LOG.info("退避到期，自动重试恢复（第 %d 次失败后）",
+                             rec.fail_count if recovery_enabled else eng.fail_count)
+                if recovery_enabled:
+                    out = rec.run_sequence(hook)
+                    pause_flag = out.paused
+                else:
+                    out = eng.run_sequence(hook)
+                    pause_flag = out.paused
                 if out.success:
                     next_retry_at = 0.0
                 else:
                     # 退避至少等 retry_interval，避免退避值异常时高频空转
                     delay = max(out.backoff_delay, retry)
                     next_retry_at = time.monotonic() + delay
-                    LOG.warning("重连序列未完成：%s（退避 %.0f 秒后重试）",
+                    LOG.warning("恢复序列未完成：%s（退避 %.0f 秒后重试）",
                                 out.reason, delay)
                     if tray:
-                        tray.set_state("yellow" if not out.paused else "red")
+                        tray.set_state("yellow" if not pause_flag else "red")
         # 双速探测：在线时按 interval 常规巡检（省资源）；
         # 一旦失败按 retry_interval 快速重探，尽快确认掉线并触发重连。
         stop_event.wait(min(retry if mon.fail_streak else interval, interval))
@@ -787,7 +855,8 @@ def main(argv=None) -> int:
         import gui_probe
         ok = (monitor._selftest() and reconnect._selftest()
               and elevation._selftest() and gui_probe._selftest()
-              and _icon_selftest())
+              and nic_control._selftest() and reboot._selftest()
+              and recovery._selftest() and _icon_selftest())
         return 0 if ok else 1
 
     if args.diag_icon:
