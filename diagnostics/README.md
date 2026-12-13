@@ -69,3 +69,54 @@ $PY diagnostics/inode_log_analyzer.py --since "2026-12-12 02:00" --out report.md
 - 02:00-03:00 时段工具归类为**本机 iNode 进程间通信故障**，见
   `sendSyncReq1 failed to send message to RecvPID: 5020`、`bind() failed`、
   `the protocal process is not alive`，与「整机重启必恢复」的实测现象一致（L3 兜底方向）。
+
+
+---
+
+# Portal 网页认证可行性探测（T6 / Gate D）
+
+`portal_probe.py` —— 只读探针，回答「当前网络能不能走网页认证」，
+对应任务书 §3.5 的 5 分钟验证法。
+
+## 安全边界
+
+- **只发 GET，从不 POST 凭据**，不填账号密码，不做登录
+- 不退出 iNode、不改配置；进入未认证状态须人工操作
+- 内网 IP / 会话令牌默认脱敏；`--no-mask` 仅供本地人工核对
+- 结论三态：通过 / 需未认证状态 / 失败；另给「受限 ACL」「验证码」风险提示
+
+## 用法
+
+```bash
+PY="C:/Users/yw/.workbuddy/binaries/python/versions/3.13.12/python.exe"
+$PY diagnostics/portal_probe.py --selftest
+$PY diagnostics/portal_probe.py                          # 内置 HTTP 目标池
+$PY diagnostics/portal_probe.py --targets "http://neverssl.com/,http://10.151.170.1/"
+$PY diagnostics/portal_probe.py --no-fetch-page          # 只探 302，不抓登录页
+```
+
+退出码：判定「通过」= 0，其他 = 1（便于脚本门控）。
+
+## 探测原理与两个真实坑
+
+1. **必须纯 HTTP**：HTTPS 经 TLS 加密，网关看不到明文，无法插 302——
+   这就是「打开百度不弹认证页」的原因。
+2. **禁止自动跟随 302**：urllib 默认跟随，会把 Location 吃掉；工具用
+   `HTTPRedirectHandler` 子类禁止跟随，才能读到 Portal 真身。
+3. **站点自身 http→https 跳转必须排除**（实测踩坑）：`www.qq.com` 会返回
+   302 → `https://www.qq.com/`，若不看 Location 主机就会把腾讯首页误判为
+   Portal 登录页。工具要求 Location 主机为**私有 IP**（10/172.16-31/192.168）
+   才认定为 Portal，并把该回归用例写进自测。
+4. **已认证状态不会触发 302**：实测当前网络直接 200，工具据此判定
+   「需未认证状态」并提示先退出 iNode 再重跑。
+
+## 判定逻辑
+
+- 302 → 内网地址 + 登录页有 iMC 特征（`t=li`/`userPwd`/`t=hb`）→ **通过（高）**
+- 302 → 内网但无 iMC 特征 → 待人工确认（中）
+- 全部直连 200 → 需未认证状态（中），提示退出 iNode 后重跑
+- 全部超时 → 失败（低），提示检查链路或 `--targets` 自定义目标
+
+**通过 ≠ 可用**：脚本只证明存在 Portal 认证页及其策略特征；是否真能上网
+须人工登录验证（二三次登录 + 全网访问 + 睡眠恢复）。若端口强制「仅限 iNode」
+或页面有验证码，脚本化需降级为浏览器自动化。
