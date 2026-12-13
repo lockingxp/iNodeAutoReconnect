@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import contextlib
 import ctypes
 import logging
 import os
@@ -615,6 +616,41 @@ def resolve_dry_run(cfg: configparser.ConfigParser,
     return cfg.getboolean("recovery", "dry_run", fallback=False)
 
 
+# ---------------------------------------------------------------------------
+# 单实例保护（同类工具 CampusPortal 同款思路）
+# ---------------------------------------------------------------------------
+_MUTEX_NAME = "Local\\iNodeAutoReconnect_SingleInstance"
+
+
+def acquire_single_instance(name: str = _MUTEX_NAME):
+    """
+    命名互斥体单实例保护：已运行实例存在时返回 None（应退出），
+    否则返回互斥体句柄（进程存活期间持有，退出自动释放）。
+
+    双实例危害：并发探测双写日志、双份恢复序列（互斥锁只在进程内有效）、
+    开机自启 + 手动双击同时发生时尤其容易触发。
+    """
+    if not sys.platform.startswith("win"):
+        return object()  # 非 Windows 无命名互斥体，跳过保护
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    handle = k32.CreateMutexW(None, False, name)
+    if not handle or ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        return None
+    return handle
+
+
+def _single_instance_selftest() -> bool:
+    """单实例互斥体：独立测试名，首次获取成功、重复获取返回 None。"""
+    test_name = "Local\\iNodeAutoReconnect_SelfTest"
+    h1 = acquire_single_instance(test_name)
+    h2 = acquire_single_instance(test_name)
+    ok = h1 is not None and h2 is None
+    print("[%s] 单实例互斥体（首获=%s 重复被挡=%s）"
+          % ("PASS" if ok else "FAIL", h1 is not None, h2 is None))
+    return ok
+
+
 def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
                stop_event: threading.Event,
                gui: win_gui.Win32Window | None = None,
@@ -773,48 +809,65 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
     # 之后即使一直失败也返回 False。若只在 offline 时重连，序列失败后便永不重试
     # （退避 backoff_delay 算了却没人用）。这里记录下次允许重试的时间戳，
     # 只要仍判定掉线（status_text == offline）且退避到期，就主动再跑序列。
+    # 启动宽限期：开机自启后网络/iNode 可能尚未就绪，宽限内只探测不触发恢复
+    # 序列，避免开机误判触发网卡翻转或重启倒计时（同类工具 hotplug 空窗经验）。
+    grace = max(0.0, cfg.getfloat("recovery", "startup_grace_seconds", fallback=120.0))
+    started_at = time.monotonic()
     next_retry_at = 0.0
     while not stop_event.is_set():
-        offline = mon.feed()
-        is_down = offline or mon.status_text == "offline"
-        if gui:
-            status_text = ("状态: %s\n暂停: %s\n最近探测: %s\n累计: %s" % (
-                "掉线（执行恢复中）" if is_down else
-                {"online": "在线", "degraded": "波动", "offline": "离线"}[mon.status_text],
-                "是" if eng.paused else "否",
-                mon.last_result.summary() if mon.last_result else "-",
-                mon.stats_line()))
-            gui.set_status(status_text)
-        if tray and not eng.paused and not offline:
-            tray.set_state("green" if mon.status_text == "online" else "yellow")
-        if not is_down:
-            # 网络已恢复：清零重试调度，下次掉线可立即重连
-            next_retry_at = 0.0
-        elif not eng.paused:
-            due = not offline and time.monotonic() >= next_retry_at
-            if offline or due:
-                if due:
-                    LOG.info("退避到期，自动重试恢复（第 %d 次失败后）",
-                             rec.fail_count if recovery_enabled else eng.fail_count)
-                if recovery_enabled:
-                    out = rec.run_sequence(hook)
-                    pause_flag = out.paused
-                else:
-                    out = eng.run_sequence(hook)
-                    pause_flag = out.paused
-                if out.success:
-                    next_retry_at = 0.0
-                else:
-                    # 退避至少等 retry_interval，避免退避值异常时高频空转
-                    delay = max(out.backoff_delay, retry)
-                    next_retry_at = time.monotonic() + delay
-                    LOG.warning("恢复序列未完成：%s（退避 %.0f 秒后重试）",
-                                out.reason, delay)
-                    if tray:
-                        tray.set_state("yellow" if not pause_flag else "red")
-        # 双速探测：在线时按 interval 常规巡检（省资源）；
-        # 一旦失败按 retry_interval 快速重探，尽快确认掉线并触发重连。
-        stop_event.wait(min(retry if mon.fail_streak else interval, interval))
+        # 主循环异常兜底：monitor/恢复序列抛未捕获异常会让 daemon 线程静默死亡
+        # （托盘还在、监测停摆、心跳消失且无人报警）。捕获后等待一个重试间隔继续。
+        try:
+            offline = mon.feed()
+            is_down = offline or mon.status_text == "offline"
+            if gui:
+                status_text = ("状态: %s\n暂停: %s\n最近探测: %s\n累计: %s" % (
+                    "掉线（执行恢复中）" if is_down else
+                    {"online": "在线", "degraded": "波动",
+                     "offline": "离线"}[mon.status_text],
+                    "是" if eng.paused else "否",
+                    mon.last_result.summary() if mon.last_result else "-",
+                    mon.stats_line()))
+                gui.set_status(status_text)
+            if tray and not eng.paused and not offline:
+                tray.set_state("green" if mon.status_text == "online" else "yellow")
+            if not is_down:
+                # 网络已恢复：清零重试调度，下次掉线可立即重连
+                next_retry_at = 0.0
+            elif not eng.paused:
+                due = not offline and time.monotonic() >= next_retry_at
+                if offline or due:
+                    elapsed = time.monotonic() - started_at
+                    if elapsed < grace:
+                        LOG.info("启动宽限期（剩余 %.0f 秒）：暂不执行恢复序列，"
+                                 "仅持续探测确认是否真掉线", grace - elapsed)
+                    else:
+                        if due:
+                            LOG.info("退避到期，自动重试恢复（第 %d 次失败后）",
+                                     rec.fail_count if recovery_enabled
+                                     else eng.fail_count)
+                        if recovery_enabled:
+                            out = rec.run_sequence(hook)
+                            pause_flag = out.paused
+                        else:
+                            out = eng.run_sequence(hook)
+                            pause_flag = out.paused
+                        if out.success:
+                            next_retry_at = 0.0
+                        else:
+                            # 退避至少等 retry_interval，避免退避值异常时高频空转
+                            delay = max(out.backoff_delay, retry)
+                            next_retry_at = time.monotonic() + delay
+                            LOG.warning("恢复序列未完成：%s（退避 %.0f 秒后重试）",
+                                        out.reason, delay)
+                            if tray:
+                                tray.set_state("yellow" if not pause_flag else "red")
+            # 双速探测：在线时按 interval 常规巡检（省资源）；
+            # 一旦失败按 retry_interval 快速重探，尽快确认掉线并触发重连。
+            stop_event.wait(min(retry if mon.fail_streak else interval, interval))
+        except Exception:
+            LOG.exception("监测主循环异常（已捕获，%.0f 秒后继续）", retry)
+            stop_event.wait(retry)
 
 
 def _icon_dominant(img: object) -> tuple[int, int, int] | None:
@@ -961,7 +1014,7 @@ def main(argv=None) -> int:
               and elevation._selftest() and gui_probe._selftest()
               and nic_control._selftest() and reboot._selftest()
               and recovery._selftest() and _icon_selftest()
-              and _dry_run_selftest())
+              and _dry_run_selftest() and _single_instance_selftest())
         return 0 if ok else 1
 
     if args.diag_icon:
@@ -976,6 +1029,17 @@ def main(argv=None) -> int:
 
     if args.verify_bundle:
         return _verify_bundle(cfg)
+
+    # 单实例保护：双实例会并发探测、双写日志、双份恢复序列（须在提权前拦截，
+    # 否则双实例各自弹 UAC）
+    _instance_mutex = acquire_single_instance()
+    if _instance_mutex is None:
+        LOG.error("检测到已有实例在运行，本实例退出（单实例保护）")
+        with contextlib.suppress(Exception):
+            ctypes.windll.user32.MessageBoxW(
+                None, "iNode 自动重连已在运行中，请查看任务栏托盘图标。",
+                "iNode 自动重连", 0x40)  # MB_ICONINFORMATION
+        return 0
 
     # 自动提权：coord/image 点击需向 High 完整性的 iNode 窗口注入事件，
     # Medium 进程会被 UIPI 拦截。启动时自动请求一次 UAC，用 --elevated 标记防循环。

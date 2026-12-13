@@ -192,7 +192,12 @@ class Win32Window:
             _user32.ShowWindow(hwnd, SW_HIDE)  # 最小化 = 隐藏到托盘
             return 0
         if msg == WM_SIZE:
-            self._layout_button(lparam & 0xFFFF, (lparam >> 16) & 0xFFFF)
+            # 同步窗口尺寸：WM_PAINT 绘制区域依赖 width/height，resize 不同步
+            # 会导致文字区与按钮错位（审计发现 P0）
+            cw, ch = lparam & 0xFFFF, (lparam >> 16) & 0xFFFF
+            with self._lock:
+                self.width, self.height = cw, ch
+            self._layout_button(cw, ch)
             return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
         if msg == WM_COMMAND and (wparam & 0xFFFF) == BTN_CANCEL_ID:
             cb = self.on_cancel
@@ -207,18 +212,18 @@ class Win32Window:
                 with self._lock:
                     text = self._status
                     countdown = self._countdown
+                    ww, wh = self.width, self.height
                 old_font = _gdi32.SelectObject(hdc, _stock(DEFAULT_GUI_FONT))
                 _gdi32.SetBkMode(hdc, TRANSPARENT)
                 m = PAINT_MARGIN
-                rc = wintypes.RECT(m, m, self.width - 2 * m,
-                                   self.height - 2 * m - BTN_H)
+                rc = wintypes.RECT(m, m, ww - 2 * m, wh - 2 * m - BTN_H)
                 _user32.DrawTextW(hdc, ctypes.c_wchar_p(text), -1,
                                   ctypes.byref(rc), DT_WORDBREAK)
                 if countdown:
                     # 倒计时区红字绘制在状态区下方，两块文本互不覆盖
                     old_color = _gdi32.SetTextColor(hdc, RGB_RED)
-                    rc2 = wintypes.RECT(m, self.height // 2, self.width - 2 * m,
-                                        self.height - BTN_H - 2 * m)
+                    rc2 = wintypes.RECT(m, wh // 2, ww - 2 * m,
+                                        wh - BTN_H - 2 * m)
                     _user32.DrawTextW(hdc, ctypes.c_wchar_p(countdown), -1,
                                       ctypes.byref(rc2), DT_WORDBREAK)
                     _gdi32.SetTextColor(hdc, old_color)

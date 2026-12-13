@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+import re
 import subprocess
 import sys
 import time
@@ -28,6 +29,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 LOG = logging.getLogger("inode.monitor")
+
+# 探测专用 opener：绕过系统代理（Clash/mihomo TUN 等会让「代理通」冒充「直连通」，
+# 同类工具 CampusPortal 实测的代理干扰问题）。OpenerDirector.open 线程安全。
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+# RFC1918 私有网段（Portal 劫持跳转目标的识别用）
+_PRIVATE_IP_RE = re.compile(
+    r"^(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+    r"|192\.168\.\d{1,3}\.\d{1,3}"
+    r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})$")
 
 
 def load_target_pools(path) -> dict:
@@ -91,13 +102,27 @@ def ping_once(target: str, timeout: float = 2.0) -> bool:
 
 
 def http_once(url: str, timeout: float = 3.0) -> bool:
-    """单次 HTTP 探活：2xx/3xx 视为可达；DNS/超时/5xx 视为不可达。"""
+    """
+    单次 HTTP 探活：2xx/3xx 视为可达；DNS/超时/5xx 视为不可达。
+
+    防护两件事（同类工具实测经验）：
+      1. 绕过系统代理——代理软件在线时「代理通」不等于「直连通」；
+      2. 防 Portal 劫持假 200——http 明文请求被 302 到内网门户 IP 时判不可达
+        （https 有证书校验天然免疫，池中少数 http 目标靠本检查兜底）。
+    """
     if not url:
         return False
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "iNodeAutoReconnect/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return 200 <= resp.status < 400
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+            if not (200 <= resp.status < 400):
+                return False
+            final_host = urllib.parse.urlsplit(resp.geturl()).hostname or ""
+            orig_host = urllib.parse.urlsplit(url).hostname or ""
+            if (final_host != orig_host and _PRIVATE_IP_RE.match(final_host)):
+                LOG.debug("疑似 Portal 劫持: %s -> %s，判不可达", url, resp.geturl())
+                return False
+            return True
     except Exception:  # noqa: BLE001
         return False
 
@@ -310,7 +335,16 @@ def _selftest() -> bool:
     ok6 = ev1 and ev2 and ev3
     print("[%s] monitor 事件统计（触发=%s 不重复=%s 时长=%.0fs）" % (
         "PASS" if ok6 else "FAIL", ev1, ev2, m2.total_offline_seconds))
-    return bool(ok and ok2 and ok3 and ok4 and ok5 and ok6)
+
+    # 私有网段识别（Portal 劫持跳转判据）
+    ok7 = (_PRIVATE_IP_RE.match("10.151.170.225") is not None
+           and _PRIVATE_IP_RE.match("172.16.0.1") is not None
+           and _PRIVATE_IP_RE.match("192.168.1.1") is not None
+           and _PRIVATE_IP_RE.match("8.8.8.8") is None
+           and _PRIVATE_IP_RE.match("172.32.0.1") is None
+           and _PRIVATE_IP_RE.match("www.portal.example") is None)
+    print("[%s] monitor 私有网段识别（防劫持判据）" % ("PASS" if ok7 else "FAIL"))
+    return bool(ok and ok2 and ok3 and ok4 and ok5 and ok6 and ok7)
 
 
 if __name__ == "__main__":
