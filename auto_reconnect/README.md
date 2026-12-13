@@ -68,6 +68,12 @@ python gui_probe.py --state --title iNode   :: 只读判定当前连接状态（
 | probe | retry_interval | 失败后快速重试间隔（默认 15 秒，尽快确认掉线） |
 | autostart | auto_elevate | 启动时自动 UAC 提权（默认 true，需管理员权限点击） |
 | autostart | auto_install | 启动时自动部署开机自启（默认 true，设 false 可关闭） |
+| recovery | enabled | 新恢复路径开关（默认 true；false 回退旧 GUI 点击引擎） |
+| recovery | nic_flip_enabled | 网卡翻转制造 link-down 清 Portal 会话（默认 true） |
+| recovery | dry_run | **默认 false（真实执行）**；设 true 或启动带 `--dry-run` 才只记日志不执行 |
+| recovery | countdown_seconds | 重启前应用内倒计时（默认 180 秒，托盘菜单可取消） |
+| recovery | idle_gate_minutes | 空闲门控：键鼠空闲满 N 分钟才允许倒计时（默认 10） |
+| recovery | max_reboots_per_day | 每日整机重启上限（默认 2） |
 
 **探测目标池（`target_pools.json`）**：由本机实测生成——对 130 个常见大网站逐一做 DNS 解析 + ICMP ping + HTTP GET，两轮复验后筛出 50 个稳定回包的 IP 与 50 个稳定可达的网址。每次探测从两个池各随机取一个（ping 与 HTTP 互为补充，任一通即在线），避免固定网关 `10.151.170.1` 因 ACL 禁 ICMP 而永远失败导致误判。该文件可从 `probe_pools.py` + `build_pools.py` 重新实测生成。
 
@@ -90,7 +96,10 @@ python gui_probe.py --state --title iNode   :: 只读判定当前连接状态（
 python main.py --selftest     :: 仅自测
 python main.py --no-tray      :: 无托盘调试
 python main.py                :: 托盘常驻
+python main.py --dry-run      :: 托盘常驻，恢复动作只记日志不真实执行
 ```
+
+**DRY_RUN 语义**：默认**真实执行**（网卡翻转 + 整机重启均生效）。两种方式进入只记日志的演练模式：`config.ini` 设 `[recovery] dry_run = true`，或启动带 `--dry-run` 参数（优先级高于配置文件，提权重启后参数保留）。启动日志会打印 `DRY_RUN=...` 当前模式。
 
 单 exe（无需 Python 环境，推荐）：
 ```
@@ -98,6 +107,7 @@ dist\iNodeAutoReconnect.exe                  双击即托盘常驻
 dist\iNodeAutoReconnect.exe --selftest       内置自测（看退出码）
 dist\iNodeAutoReconnect.exe --verify-bundle  资源自检：释放配置/池、加载三态图标、随机探测一次
 dist\iNodeAutoReconnect.exe --diag-icon      图标诊断：打印三态实际主色与缓存状态后退出
+dist\iNodeAutoReconnect.exe --dry-run        演练模式：恢复动作只记日志不真实执行
 ```
 首次运行会在 exe 同目录释放 `config.ini` 与 `target_pools.json`，之后编辑该 `config.ini` 即可改参数；
 三态图标（`assets/inode_auto_reconnect_{green,yellow,red}.png`）与 ICO 已内嵌，无需外部文件。

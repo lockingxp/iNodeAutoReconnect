@@ -559,9 +559,23 @@ class TrayController:
 # ---------------------------------------------------------------------------
 # 主循环
 # ---------------------------------------------------------------------------
+def resolve_dry_run(cfg: configparser.ConfigParser,
+                    override: bool | None = None) -> bool:
+    """
+    DRY_RUN 解析，优先级：命令行 --dry-run > config.ini > 默认 false。
+
+    默认 false = 真实执行（网卡翻转 + 整机重启生效）；
+    config.ini [recovery] dry_run = true 或启动带 --dry-run 时只记日志不执行。
+    """
+    if override:
+        return True
+    return cfg.getboolean("recovery", "dry_run", fallback=False)
+
+
 def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
                stop_event: threading.Event,
-               gui: win_gui.Win32Window | None = None) -> None:
+               gui: win_gui.Win32Window | None = None,
+               dry_run_override: bool | None = None) -> None:
     gw = cfg.get("probe", "gateway", fallback="").strip()
     urls = _csv(cfg.get("probe", "urls", fallback=""))
     pools_path = cfg.get("probe", "target_pools", fallback="target_pools.json").strip()
@@ -587,7 +601,10 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
     nic_name = cfg.get("recovery", "nic_name", fallback="").strip()
     if not nic_name:
         nic_name = nic_control.choose_interface()
-    dry_run = cfg.getboolean("recovery", "dry_run", fallback=True)
+    dry_run = resolve_dry_run(cfg, dry_run_override)
+    LOG.info("DRY_RUN=%s（%s）", dry_run,
+             "只记日志，不翻转网卡、不真重启" if dry_run
+             else "真实执行：网卡翻转与整机重启均生效")
     countdown = cfg.getfloat("recovery", "countdown_seconds", fallback=180.0)
     idle_gate = cfg.getfloat("recovery", "idle_gate_minutes", fallback=10.0) * 60.0
     max_reboots = cfg.getint("recovery", "max_reboots_per_day", fallback=2)
@@ -798,6 +815,34 @@ def _icon_selftest() -> bool:
     return ok
 
 
+def _dry_run_selftest() -> bool:
+    """验证 DRY_RUN 解析优先级：命令行 --dry-run > config.ini > 默认 false。"""
+    import configparser as _cp
+
+    def _cfg(val: str | None) -> _cp.ConfigParser:
+        c = _cp.ConfigParser()
+        c.add_section("recovery")
+        if val is not None:
+            c.set("recovery", "dry_run", val)
+        return c
+
+    cases = [
+        ("默认（无 dry_run 键）", _cfg(None), None, False),
+        ("config 显式 false", _cfg("false"), None, False),
+        ("config 显式 true", _cfg("true"), None, True),
+        ("config=false + --dry-run 强制", _cfg("false"), True, True),
+        ("config=true + 无参数", _cfg("true"), False, True),
+    ]
+    ok = True
+    for name, c, override, expect in cases:
+        got = resolve_dry_run(c, override)
+        passed = got == expect
+        ok = ok and passed
+        print("dry-run-resolve [%s] %s: got=%s expect=%s"
+              % ("PASS" if passed else "FAIL", name, got, expect))
+    return ok
+
+
 def _verify_bundle(cfg: configparser.ConfigParser) -> int:
     """校验单exe资源完整性：配置、目标池、三态图标、随机探测各一次。"""
     checks = []
@@ -848,6 +893,9 @@ def main(argv=None) -> int:
                    help="禁用自动 UAC 提权（coord 点击被 UIPI 拦截时需手动以管理员运行）")
     p.add_argument("--diag-icon", action="store_true",
                    help="诊断托盘图标：打印三态实际主色与缓存状态后退出")
+    p.add_argument("--dry-run", action="store_true",
+                   help="强制 DRY_RUN：网卡翻转与整机重启只记日志不真实执行"
+                        "（优先级高于 config.ini；默认真实执行）")
     p.add_argument(elevation.ELEVATED_FLAG, action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
 
@@ -856,7 +904,8 @@ def main(argv=None) -> int:
         ok = (monitor._selftest() and reconnect._selftest()
               and elevation._selftest() and gui_probe._selftest()
               and nic_control._selftest() and reboot._selftest()
-              and recovery._selftest() and _icon_selftest())
+              and recovery._selftest() and _icon_selftest()
+              and _dry_run_selftest())
         return 0 if ok else 1
 
     if args.diag_icon:
@@ -892,7 +941,8 @@ def main(argv=None) -> int:
             gui = win_gui.Win32Window()
             tray = TrayController(None, log_path, lambda: None, lambda: None,
                                   on_show=gui.show, gui=gui)  # type: ignore
-            threading.Thread(target=run_daemon, args=(cfg, tray, stop, gui),
+            threading.Thread(target=run_daemon,
+                             args=(cfg, tray, stop, gui, args.dry_run),
                              daemon=True).start()
             tray.run()
         except ImportError as exc:
@@ -900,12 +950,12 @@ def main(argv=None) -> int:
             LOG.info("改用 --no-tray 模式运行")
             tray = None
             stop.clear()
-            run_daemon(cfg, None, stop)
+            run_daemon(cfg, None, stop, dry_run_override=args.dry_run)
         except KeyboardInterrupt:
             LOG.info("收到中断，退出")
     else:
         try:
-            run_daemon(cfg, None, stop)
+            run_daemon(cfg, None, stop, dry_run_override=args.dry_run)
         except KeyboardInterrupt:
             LOG.info("收到中断，退出")
 
