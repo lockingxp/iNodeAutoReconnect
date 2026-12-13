@@ -526,8 +526,10 @@ class TrayController:
         self.gui = gui
         self.icon = None
         self._color = "red"
-        # 当天统计展示：run_daemon 启动后注入 daily.line；菜单项/提示用
-        self.stats_fn: Callable[[], str] | None = None
+        # 当天统计展示：run_daemon 启动后注入；菜单项/提示用
+        self.stats_fn: Callable[[], str] | None = None  # 今日行
+        self.stats_yesterday_fn: Callable[[], str] | None = None  # 昨日行
+        self.stats_detail_fn: Callable[[], str] | None = None  # 近 7 天明细
 
     def set_state(self, color: str) -> None:
         # 状态去重：颜色未变则不重设图标，避免托盘无谓重绘。
@@ -582,11 +584,17 @@ class TrayController:
         import pystray  # type: ignore
 
         items = []
-        # 顶部灰字展示当天断网/恢复/重启计数（文本为回调，每次开菜单刷新）
+        # 顶部灰字展示今日/昨日计数（文本为回调，每次开菜单刷新）
         items.append(pystray.MenuItem(
             lambda _item: (self.stats_fn() if self.stats_fn
                            else "今日统计: -"),
             lambda _i, _x: None, enabled=False))
+        items.append(pystray.MenuItem(
+            lambda _item: (self.stats_yesterday_fn() if self.stats_yesterday_fn
+                           else "昨日统计: -"),
+            lambda _i, _x: None, enabled=False))
+        items.append(pystray.MenuItem(
+            "查看近 7 天统计", lambda _i, _x: self._show_stats_detail()))
         if self.on_show is not None:
             # default=True：双击托盘图标即触发显示窗口
             items.append(pystray.MenuItem(
@@ -615,6 +623,23 @@ class TrayController:
             LOG.debug("托盘停止异常: %s", exc)
         # 兜底：正常退出路径若 1.5 秒内未完成，强杀防残留
         threading.Timer(1.5, os._exit, args=(0,)).start()
+
+    def _show_stats_detail(self) -> None:
+        """弹近 7 天统计明细（独立线程 MessageBox，不阻塞托盘/窗口线程）。"""
+        fn = self.stats_detail_fn
+        if not fn:
+            return
+
+        def _run() -> None:
+            try:
+                # MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST
+                ctypes.windll.user32.MessageBoxW(
+                    None, fn(), "近 7 天统计", 0x40 | 0x10000 | 0x40000)
+            except Exception:
+                LOG.debug("统计明细弹窗失败", exc_info=True)
+
+        threading.Thread(target=_run, name="stats-detail",
+                         daemon=True).start()
 
     def _open_log(self) -> None:
         try:
@@ -745,7 +770,20 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
     LOG.info("今日统计: %s（%s）", daily.line(), stats_path)
     if tray:
         tray.stats_fn = daily.line
+        tray.stats_yesterday_fn = daily.line_yesterday
+        tray.stats_detail_fn = daily.detail_text
         tray.set_tooltip(daily.line())
+    if gui:
+        # 点击窗口里的今日/昨日统计行 → 弹近 7 天明细（独立线程，不阻塞
+        # 窗口消息循环；MessageBox 无 owner 置顶显示）
+        def _show_detail() -> None:
+            threading.Thread(
+                target=lambda: ctypes.windll.user32.MessageBoxW(
+                    None, daily.detail_text(), "近 7 天统计",
+                    0x40 | 0x10000 | 0x40000),
+                name="stats-detail", daemon=True).start()
+
+        gui.on_stats_click = _show_detail
     countdown = cfg.getfloat("recovery", "countdown_seconds", fallback=180.0)
     idle_gate = cfg.getfloat("recovery", "idle_gate_minutes", fallback=10.0) * 60.0
     max_reboots = cfg.getint("recovery", "max_reboots_per_day", fallback=2)
@@ -908,14 +946,15 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
                     tray.notify("网络掉线，正在自动恢复\n"
                                 "（网卡翻转 → 等待重连 → 重启兜底）")
             if gui:
-                status_text = ("状态: %s\n暂停: %s\n最近探测: %s\n累计: %s\n%s" % (
+                status_text = ("状态: %s\n暂停: %s\n最近探测: %s\n累计: %s"
+                               "\n%s\n%s" % (
                     "掉线（执行恢复中）" if is_down else
                     {"online": "在线", "degraded": "波动",
                      "offline": "离线"}[mon.status_text],
                     "是" if eng.paused else "否",
                     mon.last_result.summary() if mon.last_result else "-",
                     mon.stats_line(),
-                    daily.line()))
+                    daily.line(), daily.line_yesterday()))
                 gui.set_status(status_text)
             if tray and not eng.paused and not offline:
                 tray.set_state("green" if mon.status_text == "online" else "yellow")

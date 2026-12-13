@@ -42,6 +42,7 @@ WM_CLOSE = 0x0010
 WM_PAINT = 0x000F
 WM_COMMAND = 0x0111
 WM_SETFONT = 0x0030
+WM_LBUTTONDOWN = 0x0201
 SIZE_MINIMIZED = 1
 SW_HIDE = 0
 SW_SHOW = 5
@@ -55,6 +56,7 @@ WHITE_BRUSH = 0
 DEFAULT_GUI_FONT = 17
 TRANSPARENT = 1
 DT_WORDBREAK = 0x0010
+DT_CALCRECT = 0x0400  # 只测量不绘制（返回所需高度）
 WS_OVERLAPPEDWINDOW = 0x00CF0000
 WS_VISIBLE = 0x10000000
 WS_CHILD = 0x40000000
@@ -64,6 +66,8 @@ PAINT_MARGIN = 16  # 状态文字与窗口边缘的留白（px）
 BTN_CANCEL_ID = 2001  # 取消按钮子控件 ID（WM_COMMAND 识别用）
 BTN_W, BTN_H, BTN_MARGIN = 128, 32, 12  # 按钮尺寸与贴边留白
 RGB_RED = 0x0000C8C8  # COLORREF 是 0x00bbggrr → 红 (200,30,30)
+# 可点击的统计行前缀（命中后触发 on_stats_click 弹近 7 天明细）
+CLICKABLE_LINE_PREFIXES = ("今日:", "昨日:")
 
 _STOCK_CACHE: dict[int, object] = {}
 
@@ -121,6 +125,8 @@ class Win32Window:
         self._status = "初始化中..."
         self._countdown = ""  # 倒计时显示文本（空=无倒计时）
         self.on_cancel = None  # 「取消重启」按钮回调（外部注入，如 reboot_ctl.cancel）
+        self.on_stats_click = None  # 点击今日/昨日统计行回调（弹近 7 天明细）
+        self._click_rects: list[tuple[str, wintypes.RECT]] = []  # 可点击行区域
         self._btn = None
         self._lock = threading.Lock()
         self._ready = threading.Event()
@@ -205,6 +211,24 @@ class Win32Window:
                 with contextlib.suppress(Exception):
                     cb()  # 回调异常不让窗口线程崩（取消通道另有托盘菜单兜底）
             return 0
+        if msg == WM_LBUTTONDOWN:
+            # 命中今日/昨日统计行 → 弹近 7 天明细（lparam 为客户区坐标，
+            # 多显示器下可能为负，需按 16 位有符号还原）
+            x, y = lparam & 0xFFFF, (lparam >> 16) & 0xFFFF
+            if x >= 32768:
+                x -= 65536
+            if y >= 32768:
+                y -= 65536
+            with self._lock:
+                rects = list(self._click_rects)
+            for _label, r in rects:
+                if r.left <= x <= r.right and r.top <= y <= r.bottom:
+                    cb = self.on_stats_click
+                    if cb:
+                        with contextlib.suppress(Exception):
+                            cb()
+                    break
+            return 0
         if msg == WM_PAINT:
             ps = PAINTSTRUCT()
             hdc = _user32.BeginPaint(hwnd, ctypes.byref(ps))
@@ -216,13 +240,32 @@ class Win32Window:
                 old_font = _gdi32.SelectObject(hdc, _stock(DEFAULT_GUI_FONT))
                 _gdi32.SetBkMode(hdc, TRANSPARENT)
                 m = PAINT_MARGIN
-                rc = wintypes.RECT(m, m, ww - 2 * m, wh - 2 * m - BTN_H)
-                _user32.DrawTextW(hdc, ctypes.c_wchar_p(text), -1,
-                                  ctypes.byref(rc), DT_WORDBREAK)
+                # 逐行绘制（整块 DrawTextW 无法得知每行位置，点击命中需要
+                # 每行的实际矩形）；DT_CALCRECT 先测行高再画
+                y = m
+                click_rects: list[tuple[str, wintypes.RECT]] = []
+                for ln in text.split("\n"):
+                    if y > wh - BTN_H - 2 * m:
+                        break  # 超出状态区（按钮上方），不再绘制
+                    rc_meas = wintypes.RECT(m, y, ww - 2 * m, wh)
+                    _user32.DrawTextW(hdc, ctypes.c_wchar_p(ln), -1,
+                                      ctypes.byref(rc_meas),
+                                      DT_WORDBREAK | DT_CALCRECT)
+                    h = max(12, rc_meas.bottom - rc_meas.top)
+                    rc_draw = wintypes.RECT(m, y, ww - 2 * m, y + h)
+                    _user32.DrawTextW(hdc, ctypes.c_wchar_p(ln), -1,
+                                      ctypes.byref(rc_draw), DT_WORDBREAK)
+                    if ln.startswith(CLICKABLE_LINE_PREFIXES):
+                        click_rects.append((ln, rc_draw))
+                    y += h
+                with self._lock:
+                    self._click_rects = click_rects
+                status_bottom = y
                 if countdown:
                     # 倒计时区红字绘制在状态区下方，两块文本互不覆盖
                     old_color = _gdi32.SetTextColor(hdc, RGB_RED)
-                    rc2 = wintypes.RECT(m, wh // 2, ww - 2 * m,
+                    top = max(wh // 2, status_bottom + 8)
+                    rc2 = wintypes.RECT(m, top, ww - 2 * m,
                                         wh - BTN_H - 2 * m)
                     _user32.DrawTextW(hdc, ctypes.c_wchar_p(countdown), -1,
                                       ctypes.byref(rc2), DT_WORDBREAK)
@@ -291,21 +334,33 @@ def _selftest() -> bool:
     """离线自测：窗口创建、状态/倒计时更新、按钮与取消回调均不抛异常。"""
     try:
         w = Win32Window()
-        w.set_status("自测：状态文字更新\n下一行\n第三行")
+        w.set_status("自测：状态文字更新\n今日: 断网 1 次 · 恢复 0 次 · 重启 0 次"
+                     "\n昨日: 断网 2 次 · 恢复 2 次 · 重启 0 次\n第三行")
         w.show_countdown(120)
         w.clear_countdown()
         fired = []
         w.on_cancel = lambda: fired.append(1)
         if w.on_cancel:
             w.on_cancel()
+        clicked = []
+        w.on_stats_click = lambda: clicked.append(1)
+        if w.on_stats_click:
+            w.on_stats_click()
         w.hide()
         w.show()
+        # 等 WM_PAINT 跑完，验证可点击行矩形已被记录
+        import time
+        time.sleep(0.4)
+        rects = list(w._click_rects)
         w.hide()
-        ok = bool(w.hwnd) and fired == [1] and w._btn is not None
+        ok = (bool(w.hwnd) and fired == [1] and clicked == [1]
+              and w._btn is not None and len(rects) == 2
+              and all(lbl.startswith(("今日:", "昨日:")) for lbl, _r in rects))
     except Exception as exc:  # noqa: BLE001
         print("[FAIL] win_gui 自测异常: %s" % exc)
         return False
-    print("[%s] win_gui 窗口/状态/倒计时/取消按钮/隐藏恢复" % ("PASS" if ok else "FAIL"))
+    print("[%s] win_gui 窗口/状态/倒计时/取消按钮/统计行命中区/隐藏恢复"
+          % ("PASS" if ok else "FAIL"))
     return ok
 
 
