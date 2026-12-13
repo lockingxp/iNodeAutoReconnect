@@ -17,16 +17,18 @@ Gate D 一次性自动化验证脚本：网页认证（Portal 脚本化直登）
 硬性约束（用户明确）：**可以没有结论，但一定要恢复联网**。
 探测结论优先级低于恢复联网；恢复失败以退出码 2 显式暴露。
 
+默认全自动：自动提权（UAC 点一次「是」）→ 自动结束 iNode 进程 →
+只读探测 → 自动恢复联网，全程无需人工操作。
+可选退档：--manual-exit 改为手动退出 iNode；--confirm 恢复执行前确认。
+
 安全边界：
   - 探测只发 GET，从不 POST 凭据、不填账号密码（复用 portal_probe）
-  - 默认不杀 iNode 进程（--kill-inode 才自动结束）；默认请求 UAC 提权
-    （GUI 点击与进程管理需要 High 完整性，--no-elevate 可关）
   - 不重启整机、不碰网卡
 
 用法：
-  python gate_d_probe.py                 # 交互确认后执行
-  python gate_d_probe.py --yes --kill-inode   # 全自动（含结束 iNode 进程）
-  python gate_d_probe.py --selftest      # 内置自测
+  python gate_d_probe.py                  # 全自动（默认）
+  python gate_d_probe.py --manual-exit    # 手动退出 iNode
+  python gate_d_probe.py --selftest       # 内置自测
 """
 
 from __future__ import annotations
@@ -50,6 +52,7 @@ for p in (str(BASE), str(AUTO_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import nic_control  # noqa: E402  # 网卡翻转（--nic-flip 制造真未认证态）
 import portal_probe as pp  # noqa: E402  # 复用只读探测（GET，不发凭据）
 import win_input  # noqa: E402  # 复用原生点击与完整性探测
 
@@ -115,7 +118,11 @@ def wait_procs_gone(timeout: float) -> bool:
 
 
 def find_inode_exe() -> str:
-    """定位 iNode 主程序：wmic 查运行中进程路径 → 常见安装路径探测。"""
+    """定位 iNode 主程序：wmic 查运行中进程路径 → 常见安装路径探测。
+
+    必须排除 iNodeAutoReconnect.exe（本工具族，名字同样含 iNode，
+    2026-12-13 实测误匹配导致恢复阶段启动了错误的程序）。
+    """
     try:
         cp = subprocess.run(
             ["wmic", "process", "where", "name like '%iNode%'",
@@ -123,10 +130,19 @@ def find_inode_exe() -> str:
             capture_output=True, timeout=15,
             creationflags=CREATE_NO_WINDOW)
         text = cp.stdout.decode("gbk", "replace") if cp.stdout else ""
+        candidates = []
         for line in text.splitlines():
             p = line.strip()
-            if p.lower().endswith(".exe") and "inode" in p.lower():
-                return p
+            low = p.lower()
+            if (low.endswith(".exe") and "inode" in low
+                    and "autoreconnect" not in low):
+                candidates.append(p)
+        # 优先 iNode Client.exe 主程序
+        for c in candidates:
+            if "client" in c.lower():
+                return c
+        if candidates:
+            return candidates[0]
     except (OSError, subprocess.SubprocessError):
         pass
     for cand in DEFAULT_EXE_CANDIDATES:
@@ -229,11 +245,16 @@ def elevate() -> bool:
 # ---------------------------------------------------------------------------
 def run(args: argparse.Namespace) -> int:
     timeline: list[str] = []
+    run_log = BASE / "logs" / "gate_d_run.log"  # 固定文件名：提权重启后继续追加
 
     def log(msg: str) -> None:
         line = "[%s] %s" % (datetime.now().strftime("%H:%M:%S"), msg)
         print(line, flush=True)
         timeline.append(line)
+        with contextlib.suppress(OSError):
+            run_log.parent.mkdir(parents=True, exist_ok=True)
+            with open(run_log, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
 
     # ---- Phase 0 预检（联网中） ----
     procs = list_inode_procs()
@@ -254,9 +275,9 @@ def run(args: argparse.Namespace) -> int:
         log("探测目标全部超时/不可达，网络当前不通——中止（恢复联网无保障）")
         return 2
 
-    if not args.yes:
-        print("\n即将执行 Gate D 验证：")
-        print("  1. %s iNode 客户端（网络将断开，本脚本与外部助手都会暂时掉线）"
+    if args.confirm:
+        print("\n即将执行 Gate D 验证（全自动）：")
+        print("  1. %s iNode 客户端（网络将断开）"
               % ("自动结束" if args.kill_inode else "请你手动退出"))
         print("  2. 只读探测 Portal 登录页（GET，不提交任何凭据）")
         print("  3. 探测后自动恢复联网（启动 iNode → 点击连接 → 人工兜底）")
@@ -268,7 +289,15 @@ def run(args: argparse.Namespace) -> int:
             return 0
 
     # ---- Phase 1 进入未认证态 ----
-    if need_exit:
+    if args.nic_flip:
+        nic_name = nic_control.choose_interface()
+        log("网卡翻转制造 link-down 清 Portal 会话（实测退出 iNode 进程"
+            "不会注销会话，2026-12-13 20:03 首跑结论）: %s" % nic_name)
+        flipped, detail = nic_control.flip_interface(
+            nic_name, net_online, down_seconds=2.0, dry_run=False)
+        log("网卡翻转: %s（flipped=%s）" % (detail, flipped))
+        time.sleep(2.0)
+    elif need_exit:
         if args.kill_inode:
             killed = kill_inode()
             log("已自动结束进程: %s" % (", ".join(killed) or "无"))
@@ -302,8 +331,23 @@ def run(args: argparse.Namespace) -> int:
     recovered = False
 
     if net_online():
-        log("L0: 网络已自行恢复（无需启动 iNode）")
+        log("L0: 网络已自行恢复")
         recovered = True
+        # 但 iNode 进程可能已被结束（首跑杀进程后 L0 恢复、未重启 iNode）——
+        # 恢复联网的完整语义包含「iNode 客户端回来」，补启动（异步不阻塞）
+        if exe and not list_inode_procs():
+            log("L0: iNode 进程不在，补启动: %s" % exe)
+            with contextlib.suppress(OSError):
+                subprocess.Popen([exe], close_fds=True)
+
+    if not recovered and list_inode_procs():
+        log("L1': iNode 进程仍在运行（网卡翻转模式），等待其自动重连（最多 30s）...")
+        for _ in range(6):
+            if net_online():
+                recovered = True
+                log("L1': iNode 自动重连成功，网络恢复")
+                break
+            time.sleep(5)
 
     if not recovered and exe:
         log("L1: 启动 iNode: %s" % exe)
@@ -411,10 +455,14 @@ def _selftest() -> bool:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="gate_d_probe.py",
-        description="Gate D 一次性自动化验证：探测后必须恢复联网（硬要求）")
-    parser.add_argument("--yes", action="store_true", help="跳过交互确认")
-    parser.add_argument("--kill-inode", action="store_true",
-                        help="自动结束 iNode 进程（默认请用户手动退出）")
+        description="Gate D 一次性全自动验证：探测后必须恢复联网（硬要求）")
+    parser.add_argument("--confirm", action="store_true",
+                        help="执行前交互确认（默认直接执行）")
+    parser.add_argument("--nic-flip", action="store_true",
+                        help="用网卡翻转（link-down）制造未认证态"
+                             "（实测退出 iNode 进程不会注销 Portal 会话）")
+    parser.add_argument("--manual-exit", action="store_true",
+                        help="手动退出 iNode（默认自动结束进程）")
     parser.add_argument("--wait-exit", type=float, default=120.0,
                         help="等待 iNode 退出的超时秒数（默认 120）")
     parser.add_argument("--recover-wait", type=float, default=300.0,
@@ -425,6 +473,8 @@ def main(argv: list[str] | None = None) -> int:
                         help=argparse.SUPPRESS)  # 提权重启防循环标记
     parser.add_argument("--selftest", action="store_true", help="运行自测后退出")
     args = parser.parse_args(argv)
+    args.yes = not args.confirm       # 兼容内部判定
+    args.kill_inode = not args.manual_exit
 
     if args.selftest:
         return 0 if _selftest() else 1

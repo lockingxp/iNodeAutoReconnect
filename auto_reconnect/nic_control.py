@@ -30,7 +30,12 @@ LOG = logging.getLogger("inode.nic")
 
 CREATE_NO_WINDOW = 0x08000000
 # 网卡名需引号包裹；netsh 输出含中文，用 gbk 解码
-IFACE_RE = re.compile(r"^\s*\d+\s+\d+\s+\w+\s+(.+?)\s{2,}", re.M)
+# 中文 Win11 输出：`已启用  已连接  专用  WLAN 3`（三列状态 + 行尾接口名，
+# 接口名可含空格如「本地连接 2」）。注意必须用 [ \t] 而非 \s——\s 含换行，
+# MULTILINE 下会把分隔线行与数据行拼成一个匹配（实测吞掉状态列）。
+# group(1)=状态列（已连接/已断开连接），group(2)=接口名
+IFACE_RE = re.compile(r"^[ \t]*\S+[ \t]+(\S+)[ \t]+\S+[ \t]+(.+?)[ \t]*$", re.M)
+IFACE_HEADER_CELLS = ("接口名称", "interface name")
 
 
 def is_admin() -> bool:
@@ -45,8 +50,8 @@ def is_admin() -> bool:
         return False
 
 
-def list_interfaces() -> list[str]:
-    """列出本机网卡名（只读）。失败返回空列表。"""
+def list_interfaces_detailed() -> list[tuple[str, str]]:
+    """列出本机网卡 (名称, 状态)，状态如「已连接/已断开连接」。只读。"""
     if not sys.platform.startswith("win"):
         return []
     try:
@@ -56,10 +61,20 @@ def list_interfaces() -> list[str]:
             creationflags=CREATE_NO_WINDOW,
         )
         text = r.stdout.decode("gbk", "replace")
-        return [m.strip() for m in IFACE_RE.findall(text) if m.strip()]
+        out: list[tuple[str, str]] = []
+        for m in IFACE_RE.finditer(text):
+            name, state = m.group(2).strip(), m.group(1).strip()
+            if name and name.lower() not in IFACE_HEADER_CELLS:
+                out.append((name, state))
+        return out
     except (OSError, subprocess.SubprocessError) as exc:
         LOG.debug("netsh 列网卡失败: %s", exc)
         return []
+
+
+def list_interfaces() -> list[str]:
+    """列出本机网卡名（只读）。失败返回空列表。"""
+    return [name for name, _state in list_interfaces_detailed()]
 
 
 def _run_netsh(name: str, admin: str, dry_run: bool, timeout: float) -> bool:
@@ -129,10 +144,20 @@ def flip_interface(name: str, probe_fn, down_seconds: float = 2.0,
 
 
 def choose_interface(preferred: str = "", candidates: list[str] | None = None) -> str:
-    """选网卡：显式指定优先；否则从候选里挑名字最像主网卡的。"""
+    """选网卡：显式指定优先；否则从候选里挑名字最像主网卡的。
+
+    无 candidates 时优先选**已连接**的网卡（翻转断开的网卡无意义）——
+    2026-12-13 实测本机「本地连接 2」为断开态，原逻辑按名字优先会误选。
+    """
     if preferred and preferred.strip():
         return preferred.strip()
-    pool = candidates if candidates is not None else list_interfaces()
+    if candidates is not None:
+        pool = list(candidates)
+    else:
+        detailed = list_interfaces_detailed()
+        connected = [n for n, s in detailed
+                     if "已连接" in s or "connected" in s.lower()]
+        pool = connected or [n for n, _ in detailed]
     if not pool:
         return ""
     # 排除常见虚拟网卡名
@@ -159,6 +184,10 @@ def _selftest() -> bool:
 
     # 非 Windows 环境下列表为空但不抛异常
     check("list_interfaces 不抛异常", isinstance(list_interfaces(), list))
+    if sys.platform.startswith("win"):
+        # 本机真实 netsh 必须能列出网卡（2026-12-13 修复 IFACE_RE 中文列格式
+        # 后新增：此前正则匹配不到任何行，nic_name 恒为空、翻转永远跳过）
+        check("list_interfaces 真实非空", len(list_interfaces()) > 0)
     check("choose_interface 空候选", choose_interface(candidates=[]) == "")
     check("choose_interface 排除虚拟网卡",
           choose_interface(candidates=["VMware Virtual Adapter", "以太网"]) == "以太网")
