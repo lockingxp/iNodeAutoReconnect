@@ -725,6 +725,10 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
         backoff_base=cfg.getfloat("recovery", "backoff_base", fallback=30.0),
         backoff_max=cfg.getfloat("recovery", "backoff_max", fallback=120.0),
         max_fail=cfg.getint("recovery", "max_fail", fallback=5),
+        post_flip_wait_seconds=cfg.getfloat(
+            "recovery", "post_flip_wait_seconds", fallback=30.0),
+        post_flip_probe_interval=cfg.getfloat(
+            "recovery", "post_flip_probe_interval", fallback=5.0),
     )
 
     # 旧引擎保留作人工兜底（托盘菜单仍可走 GUI 点击）

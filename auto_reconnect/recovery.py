@@ -52,7 +52,8 @@ class RecoveryOrchestrator:
         backoff_base: float = 30.0,
         backoff_max: float = 120.0,
         max_fail: int = 5,
-        probe_after_flip_delay: float = 5.0,
+        post_flip_wait_seconds: float = 30.0,
+        post_flip_probe_interval: float = 5.0,
     ) -> None:
         self.probe_fn = probe_fn
         self.nic_flip_fn = nic_flip_fn
@@ -61,7 +62,10 @@ class RecoveryOrchestrator:
         self.backoff_base = max(1.0, float(backoff_base))
         self.backoff_max = max(self.backoff_base, float(backoff_max))
         self.max_fail = max(1, int(max_fail))
-        self.probe_after_flip_delay = max(0.0, float(probe_after_flip_delay))
+        # 翻转后不立刻判死：Gate D 实测 iNode 翻转后约 10s 自动重连，
+        # 窗口内多次探活，能自动恢复就不进重启倒计时。
+        self.post_flip_wait_seconds = max(0.0, float(post_flip_wait_seconds))
+        self.post_flip_probe_interval = max(1.0, float(post_flip_probe_interval))
         self.fail_count = 0
         self.paused = False
         self._lock = threading.Lock()
@@ -142,11 +146,11 @@ class RecoveryOrchestrator:
             flipped, detail = False, "网卡翻转异常: %s" % type(exc).__name__
         if flipped:
             self._emit(hook, "nic_flip_result", detail, steps)
-            self.wait_fn(self.probe_after_flip_delay)
-            if self._safe_probe():
-                self._emit(hook, "success", "网卡翻转后网络恢复", steps)
+            if self._wait_for_recover(hook, steps):
                 return self._success(steps, "网卡翻转恢复", nic_flip=True)
-            self._emit(hook, "nic_flip_fail", "网卡翻转后仍未通", steps)
+            self._emit(hook, "nic_flip_fail",
+                       "翻转后等待 %.0f 秒仍未通" % self.post_flip_wait_seconds,
+                       steps)
         else:
             self._emit(hook, "nic_flip_skip", detail, steps)
 
@@ -173,6 +177,30 @@ class RecoveryOrchestrator:
             return self._success(steps, reason, nic_flip=True, reboot=True)
         self._emit(hook, "reboot_fail", reason, steps)
         return self._failure(hook, steps, reason, nic_flip=True, reboot=True)
+
+    def _wait_for_recover(self, hook: Hook | None, steps: list[str]) -> bool:
+        """
+        翻转后等待窗口内多次探活，任一次通过即恢复。
+
+        窗口 0 表示不等待（翻转后直接进重启层）。探活间隔下限 1 秒，
+        最后一次等待自动截断到窗口剩余，保证总等待不超过窗口值。
+        """
+        total = self.post_flip_wait_seconds
+        if total <= 0:
+            return False
+        self._emit(hook, "nic_flip_wait",
+                   "等待 iNode 自动重连（最多 %.0f 秒，每 %.0f 秒探活）"
+                   % (total, self.post_flip_probe_interval), steps)
+        waited = 0.0
+        while waited < total - 1e-9:
+            slot = min(self.post_flip_probe_interval, total - waited)
+            self.wait_fn(slot)
+            waited += slot
+            if self._safe_probe():
+                self._emit(hook, "success",
+                           "网卡翻转后网络恢复（等待 %.0f 秒）" % waited, steps)
+                return True
+        return False
 
     def _safe_probe(self) -> bool:
         try:
@@ -232,13 +260,64 @@ def _selftest() -> bool:
         probe_fn=probe,
         nic_flip_fn=lambda: (True, "翻转成功"),
         reboot_fn=lambda: called.__setitem__("reboot", called["reboot"] + 1),
-        wait_fn=no_wait, probe_after_flip_delay=0)
+        wait_fn=no_wait, post_flip_wait_seconds=30, post_flip_probe_interval=5)
     r = o.run_sequence()
     check("网卡翻转恢复", r.success and r.nic_flip_attempted
           and "网卡翻转" in r.reason)
 
+    # 2b) 翻转后窗口内第 3 次探活才通 → 探活 2 次、等 2 次，不重启
+    from reboot import RebootOutcome
+
+    probe_n = {"n": 0}
+    waits: list[float] = []
+
+    def probe_late() -> bool:
+        probe_n["n"] += 1
+        return probe_n["n"] >= 3  # 进入判掉线(1) + 窗口探活第2次(3)才通
+
+    o = RecoveryOrchestrator(
+        probe_fn=probe_late,
+        nic_flip_fn=lambda: (True, "翻转成功"),
+        reboot_fn=lambda: called.__setitem__("reboot", called["reboot"] + 1),
+        wait_fn=waits.append, post_flip_wait_seconds=30,
+        post_flip_probe_interval=5)
+    r = o.run_sequence()
+    check("翻转后多次探活恢复",
+          r.success and len(waits) == 2 and waits == [5.0, 5.0]
+          and called["reboot"] == 0)  # 成功路径不应触碰重启
+
+    # 2c) 翻转后窗口内始终不通 → 探活满 6 次（30/5）才进重启
+    probe_n = {"n": 0}
+    waits2: list[float] = []
+
+    def probe_never() -> bool:
+        probe_n["n"] += 1
+        return False
+
+    o = RecoveryOrchestrator(
+        probe_fn=probe_never,
+        nic_flip_fn=lambda: (True, "翻转成功"),
+        reboot_fn=lambda: RebootOutcome(True, "idle", "重启成功"),
+        wait_fn=waits2.append, post_flip_wait_seconds=30,
+        post_flip_probe_interval=5)
+    r = o.run_sequence()
+    check("翻转后窗口探活次数封顶",
+          r.success and r.reboot_attempted and len(waits2) == 6
+          and probe_n["n"] == 7)  # 进入 1 次 + 窗口 6 次
+
+    # 2d) 窗口为 0 → 不等待直接进重启
+    probe_n = {"n": 0}
+    o = RecoveryOrchestrator(
+        probe_fn=probe_never,
+        nic_flip_fn=lambda: (True, "翻转成功"),
+        reboot_fn=lambda: RebootOutcome(True, "idle", "重启成功"),
+        wait_fn=no_wait, post_flip_wait_seconds=0)
+    r = o.run_sequence()
+    check("窗口 0 直接进重启", r.success and r.reboot_attempted
+          and probe_n["n"] == 1)  # 仅进入序列那 1 次
+
     # 3) 翻转无效 → 重启取消
-    from reboot import STATE_COOLDOWN, RebootOutcome
+    from reboot import STATE_COOLDOWN
 
     o = RecoveryOrchestrator(
         probe_fn=lambda: False,

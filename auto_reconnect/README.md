@@ -74,10 +74,10 @@ python gui_probe.py --state --title iNode   :: 只读判定当前连接状态（
 | recovery | countdown_seconds | 重启前应用内倒计时（默认 180 秒，托盘菜单可取消） |
 | recovery | idle_gate_minutes | 空闲门控：键鼠空闲满 N 分钟才允许倒计时（默认 10） |
 | recovery | max_reboots_per_day | 每日整机重启上限（默认 2） |
-
-**探测目标池（`target_pools.json`）**：由本机实测生成——对 130 个常见大网站逐一做 DNS 解析 + ICMP ping + HTTP GET，两轮复验后筛出 50 个稳定回包的 IP 与 50 个稳定可达的网址。每次探测从两个池各随机取一个（ping 与 HTTP 互为补充，任一通即在线），避免固定网关 `10.151.170.1` 因 ACL 禁 ICMP 而永远失败导致误判。该文件可从 `probe_pools.py` + `build_pools.py` 重新实测生成。
-
-**性能优化**：探测改为 **HTTP 优先**——HTTP 走纯 Python socket 不创建子进程，在线是常态，HTTP 通则直接判在线并短路，跳过 ping.exe（Windows 每次 ping 都要 fork 子进程，约 30–60ms + 进程开销）。仅当 HTTP 不通时才用 ping 兜底，兼顾低开销与抗单点故障。
+| recovery | post_flip_wait_seconds | 翻转后等待 iNode 自动重连的窗口秒数（默认 30，窗口内多次探活，通了就不进重启层） |
+| recovery | post_flip_probe_interval | 等待窗口内的探活间隔秒数（默认 5） |
+| recovery | nic_down_seconds | 网卡禁用保持秒数（默认 2，给链路 down 与会话老化留时间） |
+| recovery | startup_grace_seconds | 启动宽限期秒数（默认 120，宽限内只探测不触发恢复，防开机误判） |
 | reconnect | wait_after_click | 每次点击后等待秒数（默认 20，可调 15-30） |
 | reconnect | backoff_base/max | 退避基数与上限；**单位是一轮完整恢复序列** |
 | reconnect | max_fail | 连续失败多少轮后暂停（默认 5，防账号锁定） |
@@ -88,6 +88,10 @@ python gui_probe.py --state --title iNode   :: 只读判定当前连接状态（
 | gui | title_keyword | iNode 主窗口标题关键字 |
 | gui | coord_x/y、disconnect_coord_x/y | 连接/断开按钮偏移；断开未配置则回退到连接坐标 |
 | gui | state_connected_keyword / state_disconnected_keyword | UIA 状态判定关键字（默认 断开 / 连接） |
+
+**探测目标池（`target_pools.json`）**：由本机实测生成——对 130 个常见大网站逐一做 DNS 解析 + ICMP ping + HTTP GET，两轮复验后筛出 50 个稳定回包的 IP 与 50 个稳定可达的网址。每次探测从两个池各随机取一个（ping 与 HTTP 互为补充，任一通即在线），避免固定网关 `10.151.170.1` 因 ACL 禁 ICMP 而永远失败导致误判。该文件可从 `probe_pools.py` + `build_pools.py` 重新实测生成。
+
+**性能优化**：探测改为 **HTTP 优先**——HTTP 走纯 Python socket 不创建子进程，在线是常态，HTTP 通则直接判在线并短路，跳过 ping.exe（Windows 每次 ping 都要 fork 子进程，约 30–60ms + 进程开销）。仅当 HTTP 不通时才用 ping 兜底，兼顾低开销与抗单点故障。
 
 ## 4. 运行
 
