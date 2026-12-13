@@ -6,9 +6,13 @@
   - 最小化（WM_SIZE + SIZE_MINIMIZED）→ 隐藏窗口。
   - show() 由托盘（双击图标/菜单项）调用，从托盘唤出窗口。
   - set_status() 线程安全地更新窗口文字，供监测线程刷新状态。
+  - show_countdown() / clear_countdown()：重启倒计时显示区（红色醒目），
+    与普通状态互不覆盖（分区绘制）。
+  - 窗口底部「取消重启」按钮 → on_cancel 回调（重启看门狗的取消通道之一）。
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import sys
 import threading
@@ -27,11 +31,17 @@ _user32.DefWindowProcW.argtypes = [
 ]
 _user32.DefWindowProcW.restype = ctypes.c_longlong
 _user32.CreateWindowExW.restype = wintypes.HWND
+_user32.SendMessageW.argtypes = [
+    wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+]
+_user32.SendMessageW.restype = ctypes.c_longlong
 
 WM_DESTROY = 0x0002
 WM_SIZE = 0x0005
 WM_CLOSE = 0x0010
 WM_PAINT = 0x000F
+WM_COMMAND = 0x0111
+WM_SETFONT = 0x0030
 SIZE_MINIMIZED = 1
 SW_HIDE = 0
 SW_SHOW = 5
@@ -47,8 +57,13 @@ TRANSPARENT = 1
 DT_WORDBREAK = 0x0010
 WS_OVERLAPPEDWINDOW = 0x00CF0000
 WS_VISIBLE = 0x10000000
+WS_CHILD = 0x40000000
+BS_DEFPUSHBUTTON = 0x0001
 CW_USEDEFAULT = 0x80000000
 PAINT_MARGIN = 16  # 状态文字与窗口边缘的留白（px）
+BTN_CANCEL_ID = 2001  # 取消按钮子控件 ID（WM_COMMAND 识别用）
+BTN_W, BTN_H, BTN_MARGIN = 128, 32, 12  # 按钮尺寸与贴边留白
+RGB_RED = 0x0000C8C8  # COLORREF 是 0x00bbggrr → 红 (200,30,30)
 
 _STOCK_CACHE: dict[int, object] = {}
 
@@ -104,6 +119,9 @@ class Win32Window:
         self.height = height
         self.hwnd = None
         self._status = "初始化中..."
+        self._countdown = ""  # 倒计时显示文本（空=无倒计时）
+        self.on_cancel = None  # 「取消重启」按钮回调（外部注入，如 reboot_ctl.cancel）
+        self._btn = None
         self._lock = threading.Lock()
         self._ready = threading.Event()
         self._error = ""
@@ -142,6 +160,20 @@ class Win32Window:
                 self._ready.set()
                 return
             self.hwnd = hwnd
+            # 取消重启按钮（子控件）：字体与窗口一致，避免系统粗体突兀
+            btn = _user32.CreateWindowExW(
+                0, "BUTTON", "取消重启",
+                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                self.width - BTN_W - BTN_MARGIN,
+                self.height - BTN_H - BTN_MARGIN,
+                BTN_W, BTN_H,
+                hwnd, BTN_CANCEL_ID, hinst, None,
+            )
+            if btn:
+                font = ctypes.cast(_gdi32.GetStockObject(DEFAULT_GUI_FONT),
+                                   ctypes.c_void_p).value or 0
+                _user32.SendMessageW(btn, WM_SETFONT, font, 1)
+                self._btn = btn
             self._ready.set()
             msg = wintypes.MSG()
             while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -159,18 +191,37 @@ class Win32Window:
         if msg == WM_SIZE and wparam == SIZE_MINIMIZED:
             _user32.ShowWindow(hwnd, SW_HIDE)  # 最小化 = 隐藏到托盘
             return 0
+        if msg == WM_SIZE:
+            self._layout_button(lparam & 0xFFFF, (lparam >> 16) & 0xFFFF)
+            return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+        if msg == WM_COMMAND and (wparam & 0xFFFF) == BTN_CANCEL_ID:
+            cb = self.on_cancel
+            if cb:
+                with contextlib.suppress(Exception):
+                    cb()  # 回调异常不让窗口线程崩（取消通道另有托盘菜单兜底）
+            return 0
         if msg == WM_PAINT:
             ps = PAINTSTRUCT()
             hdc = _user32.BeginPaint(hwnd, ctypes.byref(ps))
             try:
                 with self._lock:
                     text = self._status
+                    countdown = self._countdown
                 old_font = _gdi32.SelectObject(hdc, _stock(DEFAULT_GUI_FONT))
                 _gdi32.SetBkMode(hdc, TRANSPARENT)
                 m = PAINT_MARGIN
-                rc = wintypes.RECT(m, m, self.width - 2 * m, self.height - 2 * m)
+                rc = wintypes.RECT(m, m, self.width - 2 * m,
+                                   self.height - 2 * m - BTN_H)
                 _user32.DrawTextW(hdc, ctypes.c_wchar_p(text), -1,
                                   ctypes.byref(rc), DT_WORDBREAK)
+                if countdown:
+                    # 倒计时区红字绘制在状态区下方，两块文本互不覆盖
+                    old_color = _gdi32.SetTextColor(hdc, RGB_RED)
+                    rc2 = wintypes.RECT(m, self.height // 2, self.width - 2 * m,
+                                        self.height - BTN_H - 2 * m)
+                    _user32.DrawTextW(hdc, ctypes.c_wchar_p(countdown), -1,
+                                      ctypes.byref(rc2), DT_WORDBREAK)
+                    _gdi32.SetTextColor(hdc, old_color)
                 _gdi32.SelectObject(hdc, old_font)
             finally:
                 _user32.EndPaint(hwnd, ctypes.byref(ps))
@@ -180,11 +231,38 @@ class Win32Window:
             return 0
         return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
+    def _layout_button(self, client_w: int, client_h: int) -> None:
+        """窗口尺寸变化时把取消按钮固定在右下角（窗口线程内调用）。"""
+        if not self._btn:
+            return
+        x = max(BTN_MARGIN, client_w - BTN_W - BTN_MARGIN)
+        y = max(BTN_MARGIN, client_h - BTN_H - BTN_MARGIN)
+        _user32.MoveWindow(self._btn, x, y, BTN_W, BTN_H, True)
+
     # ------------------------------------------------------------------ API
     def set_status(self, text: str) -> None:
         """更新窗口状态文字（线程安全；触发重绘）。"""
         with self._lock:
             self._status = text
+        self._redraw()
+
+    def show_countdown(self, seconds_left: float) -> None:
+        """显示重启倒计时（红色醒目区；线程安全，由重启后台线程调用）。"""
+        with self._lock:
+            self._countdown = (
+                "将在 %d 秒后重启整机（网卡翻转无效后的兜底动作）\n"
+                "点击「取消重启」按钮可中止" % max(0, int(seconds_left)))
+        self._redraw()
+
+    def clear_countdown(self) -> None:
+        """清除倒计时显示（取消/恢复/失败后调用）。"""
+        with self._lock:
+            if not self._countdown:
+                return
+            self._countdown = ""
+        self._redraw()
+
+    def _redraw(self) -> None:
         hwnd = self.hwnd
         if hwnd:
             _user32.InvalidateRect(hwnd, None, True)
@@ -205,18 +283,24 @@ class Win32Window:
 
 
 def _selftest() -> bool:
-    """离线自测：窗口创建、文字更新、隐藏/恢复 API 均不抛异常。"""
+    """离线自测：窗口创建、状态/倒计时更新、按钮与取消回调均不抛异常。"""
     try:
         w = Win32Window()
         w.set_status("自测：状态文字更新\n下一行\n第三行")
+        w.show_countdown(120)
+        w.clear_countdown()
+        fired = []
+        w.on_cancel = lambda: fired.append(1)
+        if w.on_cancel:
+            w.on_cancel()
         w.hide()
         w.show()
         w.hide()
-        ok = bool(w.hwnd)
+        ok = bool(w.hwnd) and fired == [1] and w._btn is not None
     except Exception as exc:  # noqa: BLE001
         print("[FAIL] win_gui 自测异常: %s" % exc)
         return False
-    print("[%s] win_gui 窗口创建/状态/隐藏/恢复" % ("PASS" if ok else "FAIL"))
+    print("[%s] win_gui 窗口/状态/倒计时/取消按钮/隐藏恢复" % ("PASS" if ok else "FAIL"))
     return ok
 
 

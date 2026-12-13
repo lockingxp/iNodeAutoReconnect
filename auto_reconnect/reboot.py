@@ -105,6 +105,7 @@ class RebootController:
         wait_fn=None,
         exec_fn=None,
         uptime_fn=None,
+        tick_fn=None,
     ) -> None:
         self.probe_fn = probe_fn
         self.idle_seconds_fn = idle_seconds_fn or (lambda: 0.0)
@@ -117,6 +118,8 @@ class RebootController:
         self.wait_fn = wait_fn or time.sleep
         self.exec_fn = exec_fn or (lambda: shutdown_now(self.dry_run))
         self.uptime_fn = uptime_fn or get_uptime_seconds
+        # 倒计时每步回调 tick_fn(剩余秒数)：供 GUI 窗口显示，须自行保证线程安全
+        self.tick_fn = tick_fn
         self.state = STATE_IDLE
         self._lock = threading.Lock()
         self._reboots_today = 0
@@ -178,6 +181,11 @@ class RebootController:
                 return self._finish_cancel("检测到用户活动，取消重启")
             self.wait_fn(min(step_seconds, total - elapsed))
             elapsed += step_seconds
+            if self.tick_fn:
+                try:
+                    self.tick_fn(max(0.0, total - elapsed))
+                except Exception:
+                    LOG.debug("tick 回调异常（忽略）", exc_info=True)
 
         # 归零前复检（任务书硬要求）
         if self.cancel_event.is_set():
@@ -317,6 +325,16 @@ def _selftest() -> bool:
                          uptime_fn=lambda: 100.0)
     out = c.run_countdown(step_seconds=5)
     check("uptime 未重置报警", not out.success and "uptime" in out.reason)
+
+    # 8) tick_fn 倒计时逐步回调（GUI 显示依赖）
+    ticks: list[float] = []
+    c = RebootController(probe_fn=lambda: False, idle_seconds_fn=lambda: 900,
+                         countdown_seconds=5, dry_run=True,
+                         exec_fn=fake_exec, wait_fn=no_wait,
+                         tick_fn=ticks.append)
+    out = c.run_countdown(step_seconds=1)
+    check("tick 逐步回调", out.success and len(ticks) == 5
+          and ticks[-1] == 0.0 and ticks[0] == 4.0)
 
     print("reboot selftest: %s" % ("ALL PASS" if ok else "FAILED"))
     return ok

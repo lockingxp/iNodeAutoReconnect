@@ -100,6 +100,14 @@ def _csv(value: str) -> list[str]:
     return [x.strip() for x in value.split(",") if x.strip()]
 
 
+class SessionFormatter(logging.Formatter):
+    """带会话字段的日志格式；未携带 session 的记录填 '-'（恢复序列可 grep 关联）。"""
+
+    def format(self, record: logging.LogRecord) -> str:
+        record.__dict__.setdefault("session", "-")
+        return super().format(record)
+
+
 def setup_logging(cfg: configparser.ConfigParser) -> Path:
     log_rel = cfg.get("log", "path", fallback="logs/reconnect.log")
     log_path = Path(log_rel)
@@ -107,7 +115,8 @@ def setup_logging(cfg: configparser.ConfigParser) -> Path:
         log_path = app_dir() / log_path
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    fmt = SessionFormatter(
+        "%(asctime)s [%(levelname)s] [%(session)s] %(name)s: %(message)s")
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     fh = RotatingFileHandler(
@@ -125,6 +134,40 @@ def setup_logging(cfg: configparser.ConfigParser) -> Path:
         sh.setFormatter(fmt)
         root.addHandler(sh)
     return log_path
+
+
+def log_startup_banner(cfg: configparser.ConfigParser, dry_run: bool,
+                       log_path: Path, nic_name: str,
+                       ping_n: int, http_n: int) -> None:
+    """启动横幅：一行一个关键配置，排查问题先看这段（环境快照）。"""
+    frozen = "单exe" if is_frozen() else "源码"
+    admin = "是" if nic_control.is_admin() else "否（coord 点击与 netsh 可能被拦）"
+    installed = "已安装" if install_autostart.is_installed() else "未安装"
+    lines = [
+        "iNode 自动重连启动 | 形态=%s | 管理员=%s | 自启=%s" % (frozen, admin, installed),
+        "DRY_RUN=%s（%s）" % (
+            dry_run,
+            "演练模式：只记日志，不翻转网卡、不真重启" if dry_run
+            else "真实执行：网卡翻转与整机重启均生效"),
+        "恢复路径: enabled=%s nic=%r countdown=%.0fs idle_gate=%.0fmin"
+        " max/day=%d cooldown=%.0fmin"
+        % (cfg.getboolean("recovery", "enabled", fallback=True),
+           nic_name or "自动选择",
+           cfg.getfloat("recovery", "countdown_seconds", fallback=180.0),
+           cfg.getfloat("recovery", "idle_gate_minutes", fallback=10.0),
+           cfg.getint("recovery", "max_reboots_per_day", fallback=2),
+           cfg.getfloat("recovery", "cooldown_minutes", fallback=30.0)),
+        "探测: 常规=%.0fs 失败重试=%.0fs 阈值=%d 池 ping=%d http=%d"
+        % (cfg.getfloat("probe", "interval", fallback=300.0),
+           cfg.getfloat("probe", "retry_interval", fallback=15.0),
+           cfg.getint("probe", "threshold", fallback=2),
+           ping_n, http_n),
+        "日志: %s" % log_path,
+    ]
+    LOG.info("=" * 74)
+    for ln in lines:
+        LOG.info(ln)
+    LOG.info("=" * 74)
 
 
 # ---------------------------------------------------------------------------
@@ -575,7 +618,8 @@ def resolve_dry_run(cfg: configparser.ConfigParser,
 def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
                stop_event: threading.Event,
                gui: win_gui.Win32Window | None = None,
-               dry_run_override: bool | None = None) -> None:
+               dry_run_override: bool | None = None,
+               log_path: Path | None = None) -> None:
     gw = cfg.get("probe", "gateway", fallback="").strip()
     urls = _csv(cfg.get("probe", "urls", fallback=""))
     pools_path = cfg.get("probe", "target_pools", fallback="target_pools.json").strip()
@@ -602,12 +646,16 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
     if not nic_name:
         nic_name = nic_control.choose_interface()
     dry_run = resolve_dry_run(cfg, dry_run_override)
-    LOG.info("DRY_RUN=%s（%s）", dry_run,
-             "只记日志，不翻转网卡、不真重启" if dry_run
-             else "真实执行：网卡翻转与整机重启均生效")
+    log_startup_banner(cfg, dry_run, log_path or (app_dir() / "logs/reconnect.log"),
+                       nic_name, len(ping_pool), len(http_pool))
     countdown = cfg.getfloat("recovery", "countdown_seconds", fallback=180.0)
     idle_gate = cfg.getfloat("recovery", "idle_gate_minutes", fallback=10.0) * 60.0
     max_reboots = cfg.getint("recovery", "max_reboots_per_day", fallback=2)
+
+    def _tick(left: float) -> None:
+        # 重启后台线程 → 窗口线程安全更新（win_gui 内部有锁）
+        if gui:
+            gui.show_countdown(left)
 
     reboot_ctl = reboot.RebootController(
         probe_fn=lambda: mon.probe().online,
@@ -617,7 +665,11 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
                                       fallback=30.0) * 60.0,
         max_per_day=max_reboots,
         dry_run=dry_run,
+        tick_fn=_tick,
     )
+    if gui:
+        # 窗口「取消重启」按钮 → 置位取消事件（线程安全，仅 set Event）
+        gui.on_cancel = reboot_ctl.cancel
 
     def do_nic_flip() -> tuple[bool, str]:
         if not nic_flip_enabled or not nic_name:
@@ -669,6 +721,9 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
                 tray.set_state("red")
             elif state == "reboot_cancelled":
                 tray.set_state("green")
+        # 倒计时结束（取消/失败/成功）都清掉窗口倒计时显示区
+        if gui and state in ("reboot_cancelled", "reboot_fail", "success"):
+            gui.clear_countdown()
         if state == "backoff":
             LOG.info("退避: %s", msg)
 
@@ -723,11 +778,12 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
         offline = mon.feed()
         is_down = offline or mon.status_text == "offline"
         if gui:
-            status_text = ("状态: %s\n暂停: %s\n最近探测: %s" % (
-                "掉线（执行重连中）" if is_down else
+            status_text = ("状态: %s\n暂停: %s\n最近探测: %s\n累计: %s" % (
+                "掉线（执行恢复中）" if is_down else
                 {"online": "在线", "degraded": "波动", "offline": "离线"}[mon.status_text],
                 "是" if eng.paused else "否",
-                mon.last_result.summary() if mon.last_result else "-"))
+                mon.last_result.summary() if mon.last_result else "-",
+                mon.stats_line()))
             gui.set_status(status_text)
         if tray and not eng.paused and not offline:
             tray.set_state("green" if mon.status_text == "online" else "yellow")
@@ -942,7 +998,7 @@ def main(argv=None) -> int:
             tray = TrayController(None, log_path, lambda: None, lambda: None,
                                   on_show=gui.show, gui=gui)  # type: ignore
             threading.Thread(target=run_daemon,
-                             args=(cfg, tray, stop, gui, args.dry_run),
+                             args=(cfg, tray, stop, gui, args.dry_run, log_path),
                              daemon=True).start()
             tray.run()
         except ImportError as exc:
@@ -950,12 +1006,14 @@ def main(argv=None) -> int:
             LOG.info("改用 --no-tray 模式运行")
             tray = None
             stop.clear()
-            run_daemon(cfg, None, stop, dry_run_override=args.dry_run)
+            run_daemon(cfg, None, stop, dry_run_override=args.dry_run,
+                       log_path=log_path)
         except KeyboardInterrupt:
             LOG.info("收到中断，退出")
     else:
         try:
-            run_daemon(cfg, None, stop, dry_run_override=args.dry_run)
+            run_daemon(cfg, None, stop, dry_run_override=args.dry_run,
+                       log_path=log_path)
         except KeyboardInterrupt:
             LOG.info("收到中断，退出")
 

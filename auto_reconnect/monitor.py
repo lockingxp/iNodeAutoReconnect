@@ -21,6 +21,7 @@ import logging
 import random
 import subprocess
 import sys
+import time
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -120,6 +121,11 @@ class NetworkMonitor:
         self.last_result: ProbeResult | None = None
         self._probe_fn = probe_fn
         self.last_targets = {"ping": "", "http": ""}
+        # 可诊断性统计：掉线事件数、累计中断时长、本次掉线起点、上次事件时间
+        self.offline_events = 0
+        self.total_offline_seconds = 0.0
+        self._offline_since = 0.0
+        self._last_event_ts = time.time()
 
     def probe(self) -> ProbeResult:
         if self._probe_fn is not None:
@@ -150,25 +156,56 @@ class NetworkMonitor:
         )
 
     def feed(self, result: ProbeResult | None = None) -> bool:
-        """投入一次探测结果，返回 True 表示新判定为「掉线」（仅触发一次）。"""
+        """
+        投入一次探测结果，返回 True 表示新判定为「掉线」（仅触发一次）。
+
+        日志策略（可诊断性设计）：
+          - 常规在线探测降为 DEBUG（在线是常态，每 5 分钟一条 INFO 是噪声）；
+          - 每小时一条 [HEARTBEAT] 证明进程存活；
+          - 掉线/恢复作为 [EVENT] 记录，恢复时计算中断时长并累计统计。
+        """
         r = result or self.probe()
         self.last_result = r
-        LOG.info("探测: %s", r.summary())
 
         if r.online:
             if self.fail_streak:
-                LOG.info("网络恢复，失败计数清零（原连续失败 %d 次）", self.fail_streak)
+                duration = (time.time() - self._offline_since
+                            if self._offline_since else 0.0)
+                self.total_offline_seconds += duration
+                self._offline_since = 0.0
+                self._last_event_ts = time.time()
+                LOG.info("[EVENT] 网络恢复: 中断持续 %.0f 秒（连续失败 %d 次后恢复）",
+                         duration, self.fail_streak)
+            else:
+                # 在线心跳：近 1 小时无任何状态事件时打一条，证明进程存活
+                if time.time() - self._last_event_ts >= 3600.0:
+                    LOG.info("[HEARTBEAT] 在线（近 1 小时无状态事件，累计掉线 %d 次）",
+                             self.offline_events)
+                    self._last_event_ts = time.time()
+                LOG.debug("探测: %s", r.summary())
             self.fail_streak = 0
             self._triggered = False
             return False
 
+        if not self.fail_streak:
+            self._offline_since = time.time()  # 本轮首次失败，记掉线起点
         self.fail_streak += 1
         if self.fail_streak >= self.threshold and not self._triggered:
             self._triggered = True
-            LOG.warning("判定掉线：连续 %d 次探测失败（阈值 %d）",
-                        self.fail_streak, self.threshold)
+            self.offline_events += 1
+            self._last_event_ts = time.time()
+            LOG.warning("[EVENT] 判定掉线（第 %d 次）: 连续 %d 次探测失败"
+                        "（阈值 %d）详情: %s",
+                        self.offline_events, self.fail_streak,
+                        self.threshold, r.summary())
             return True
+        LOG.debug("探测失败 %d/%d: %s", self.fail_streak, self.threshold, r.summary())
         return False
+
+    def stats_line(self) -> str:
+        """一行式累计统计（启动横幅 / 状态窗口复用）。"""
+        return "掉线 %d 次，累计中断 %.1f 分钟" % (
+            self.offline_events, self.total_offline_seconds / 60.0)
 
     @property
     def status_text(self) -> str:
@@ -258,7 +295,22 @@ def _selftest() -> bool:
     empty = load_target_pools("__nonexistent__.json")
     ok4 = bool(empty["ping_ip_pool"] == [] and empty["http_url_pool"] == [])
     print("[%s] monitor 缺池安全回退" % ("PASS" if ok4 else "FAIL"))
-    return bool(ok and ok2 and ok3 and ok4 and ok5)
+
+    # 事件统计：掉线触发计数不重复、恢复时长累计
+    m2 = NetworkMonitor("", [], threshold=2, probe_fn=lambda: ProbeResult(False, False))
+    m2.feed()
+    m2.feed()
+    ev1 = m2.offline_events == 1          # 达到阈值 → 计 1 次掉线事件
+    m2.feed()                              # 已触发态不重复计数
+    ev2 = m2.offline_events == 1
+    m2._offline_since = time.time() - 125.0
+    m2._probe_fn = lambda: ProbeResult(False, True)
+    m2.feed()                              # 恢复 → 累计中断 ≈ 125 秒
+    ev3 = abs(m2.total_offline_seconds - 125.0) < 5.0
+    ok6 = ev1 and ev2 and ev3
+    print("[%s] monitor 事件统计（触发=%s 不重复=%s 时长=%.0fs）" % (
+        "PASS" if ok6 else "FAIL", ev1, ev2, m2.total_offline_seconds))
+    return bool(ok and ok2 and ok3 and ok4 and ok5 and ok6)
 
 
 if __name__ == "__main__":

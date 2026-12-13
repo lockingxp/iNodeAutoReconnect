@@ -37,6 +37,7 @@ class RecoveryOutcome:
     fail_count: int = 0
     backoff_delay: float = 0.0
     paused: bool = False
+    session_id: str = ""
 
 
 class RecoveryOrchestrator:
@@ -64,10 +65,13 @@ class RecoveryOrchestrator:
         self.fail_count = 0
         self.paused = False
         self._lock = threading.Lock()
+        self._session_seq = 0
+        self._session_id = "-"  # 当前恢复会话 ID（进程内递增，日志可 grep 关联）
 
     def _emit(self, hook: Hook | None, state: str, msg: str,
               steps: list[str]) -> None:
-        LOG.info("[%s] %s", state, msg)
+        LOG.info("[%s] [%s] %s", self._session_id, state, msg,
+                 extra={"session": self._session_id})
         steps.append(state)
         if hook:
             try:
@@ -87,11 +91,35 @@ class RecoveryOrchestrator:
         LOG.info("自动恢复已继续，失败计数清零")
 
     def run_sequence(self, hook: Hook | None = None) -> RecoveryOutcome:
-        """执行完整恢复序列（非阻塞互斥：拿不到锁直接返回 busy）。"""
+        """
+        执行完整恢复序列（非阻塞互斥：拿不到锁直接返回 busy）。
+
+        每次序列分配会话 ID（rec-NNN），所有日志带该前缀，序列结束打一条
+        SUMMARY 摘要（结果/原因/步骤/耗时/动作），一次恢复可 grep 单行还原。
+        """
         if not self._lock.acquire(blocking=False):
             return RecoveryOutcome(False, "已有恢复序列在进行", backoff_delay=0.0)
+        t0 = time.monotonic()
+        self._session_seq += 1
+        self._session_id = "rec-%03d" % self._session_seq
+        LOG.info("[%s] === 恢复序列开始 ===", self._session_id,
+                 extra={"session": self._session_id})
         try:
-            return self._run_locked(hook)
+            out = self._run_locked(hook)
+            out.session_id = self._session_id
+            LOG.info(
+                "[%s] SUMMARY: result=%s reason=\"%s\" steps=%s duration=%.1fs"
+                " nic_flip=%s reboot=%s",
+                self._session_id,
+                "SUCCESS" if out.success else "FAIL",
+                out.reason,
+                ",".join(out.steps) or "-",
+                time.monotonic() - t0,
+                "executed" if out.nic_flip_attempted else "skipped",
+                "executed" if out.reboot_attempted else "skipped",
+                extra={"session": self._session_id},
+            )
+            return out
         finally:
             self._lock.release()
 
