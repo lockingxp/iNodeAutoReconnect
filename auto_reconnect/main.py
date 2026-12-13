@@ -33,6 +33,7 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
+import daily_stats  # noqa: E402
 import elevation  # noqa: E402
 import install_autostart  # noqa: E402
 import monitor  # noqa: E402
@@ -524,6 +525,8 @@ class TrayController:
         self.gui = gui
         self.icon = None
         self._color = "red"
+        # 当天统计展示：run_daemon 启动后注入 daily.line；菜单项/提示用
+        self.stats_fn: Callable[[], str] | None = None
 
     def set_state(self, color: str) -> None:
         # 状态去重：颜色未变则不重设图标，避免托盘无谓重绘。
@@ -543,10 +546,24 @@ class TrayController:
         self._color = color
         LOG.info("托盘图标状态: %s", color)
 
+    def set_tooltip(self, text: str) -> None:
+        """更新托盘悬停提示（pystray title）；icon 未就绪时跳过。"""
+        if self.icon is None:
+            return
+        try:
+            self.icon.title = text
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug("更新托盘提示失败: %s", exc)
+
     def _menu(self):
         import pystray  # type: ignore
 
         items = []
+        # 顶部灰字展示当天断网/恢复/重启计数（文本为回调，每次开菜单刷新）
+        items.append(pystray.MenuItem(
+            lambda _item: (self.stats_fn() if self.stats_fn
+                           else "今日统计: -"),
+            lambda _i, _x: None, enabled=False))
         if self.on_show is not None:
             # default=True：双击托盘图标即触发显示窗口
             items.append(pystray.MenuItem(
@@ -684,6 +701,14 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
     dry_run = resolve_dry_run(cfg, dry_run_override)
     log_startup_banner(cfg, dry_run, log_path or (app_dir() / "logs/reconnect.log"),
                        nic_name, len(ping_pool), len(http_pool))
+    # 当天断网/恢复计数（持久化，跨重启累计；托盘/窗口/菜单三处展示）
+    stats_path = ((log_path.parent if log_path else app_dir() / "logs")
+                  / "daily_stats.json")
+    daily = daily_stats.DailyStats(stats_path)
+    LOG.info("今日统计: %s（%s）", daily.line(), stats_path)
+    if tray:
+        tray.stats_fn = daily.line
+        tray.set_tooltip(daily.line())
     countdown = cfg.getfloat("recovery", "countdown_seconds", fallback=180.0)
     idle_gate = cfg.getfloat("recovery", "idle_gate_minutes", fallback=10.0) * 60.0
     max_reboots = cfg.getint("recovery", "max_reboots_per_day", fallback=2)
@@ -824,14 +849,20 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
         try:
             offline = mon.feed()
             is_down = offline or mon.status_text == "offline"
+            if offline:
+                # 新判定一次掉线（feed 仅在判定沿返回 True，不会重复计数）
+                daily.increment("downs")
+                if tray:
+                    tray.set_tooltip(daily.line())
             if gui:
-                status_text = ("状态: %s\n暂停: %s\n最近探测: %s\n累计: %s" % (
+                status_text = ("状态: %s\n暂停: %s\n最近探测: %s\n累计: %s\n%s" % (
                     "掉线（执行恢复中）" if is_down else
                     {"online": "在线", "degraded": "波动",
                      "offline": "离线"}[mon.status_text],
                     "是" if eng.paused else "否",
                     mon.last_result.summary() if mon.last_result else "-",
-                    mon.stats_line()))
+                    mon.stats_line(),
+                    daily.line()))
                 gui.set_status(status_text)
             if tray and not eng.paused and not offline:
                 tray.set_state("green" if mon.status_text == "online" else "yellow")
@@ -858,6 +889,13 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
                             pause_flag = out.paused
                         if out.success:
                             next_retry_at = 0.0
+                            daily.increment("recoveries")
+                            if getattr(out, "reboot_attempted", False):
+                                # 仅统计真实执行成功的重启（取消分支
+                                # reboot_attempted=True 但 success=False，不计）
+                                daily.increment("reboots")
+                            if tray:
+                                tray.set_tooltip(daily.line())
                         else:
                             # 退避至少等 retry_interval，避免退避值异常时高频空转
                             delay = max(out.backoff_delay, retry)
@@ -1018,7 +1056,8 @@ def main(argv=None) -> int:
               and elevation._selftest() and gui_probe._selftest()
               and nic_control._selftest() and reboot._selftest()
               and recovery._selftest() and _icon_selftest()
-              and _dry_run_selftest() and _single_instance_selftest())
+              and _dry_run_selftest() and _single_instance_selftest()
+              and daily_stats._selftest())
         return 0 if ok else 1
 
     if args.diag_icon:
