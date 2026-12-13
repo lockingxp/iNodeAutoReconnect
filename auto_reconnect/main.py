@@ -555,6 +555,21 @@ class TrayController:
         except Exception as exc:  # noqa: BLE001
             LOG.debug("更新托盘提示失败: %s", exc)
 
+    def notify(self, message: str, title: str = "iNode 自动重连") -> None:
+        """
+        弹系统气泡通知（Windows Toast/balloon）。
+
+        仅在状态转换时调用（掉线沿/恢复成功/重启倒计时/取消/暂停），
+        退避重试等高频路径不打扰。图标未就绪或系统通知失败时静默跳过——
+        通知是增益通道，日志才是权威记录，不允许因通知异常影响主流程。
+        """
+        if self.icon is None:
+            return
+        try:
+            self.icon.notify(message, title)
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug("气泡通知失败（跳过）: %s", exc)
+
     def _menu(self):
         import pystray  # type: ignore
 
@@ -665,6 +680,20 @@ def _single_instance_selftest() -> bool:
     ok = h1 is not None and h2 is None
     print("[%s] 单实例互斥体（首获=%s 重复被挡=%s）"
           % ("PASS" if ok else "FAIL", h1 is not None, h2 is None))
+    return ok
+
+
+def _notify_selftest() -> bool:
+    """气泡通知：icon 未就绪（None）时不抛异常、静默跳过。"""
+    try:
+        tc = TrayController(None, Path("x.log"), lambda: None, lambda: None)
+        tc.notify("自测消息")
+        tc.set_tooltip("自测提示")
+        ok = True
+    except Exception as exc:  # noqa: BLE001
+        print("[FAIL] notify 未就绪时异常: %r" % (exc,))
+        return False
+    print("[PASS] 气泡/提示未就绪时静默跳过")
     return ok
 
 
@@ -786,6 +815,19 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
                 tray.set_state("red")
             elif state == "reboot_cancelled":
                 tray.set_state("green")
+        # 状态转换气泡（低频路径才弹，退避等高频路径静默）
+        if tray:
+            if state == "success":
+                tray.notify("网络已恢复：%s" % msg[:60])
+            elif state == "reboot_countdown":
+                tray.notify(
+                    "将在 %d 秒后重启整机\n打开状态窗口或托盘菜单"
+                    "「取消重启倒计时」可中止" % int(countdown))
+            elif state == "reboot_cancelled":
+                tray.notify("已取消重启倒计时：%s" % msg[:60])
+            elif state == "paused":
+                tray.notify("连续失败达上限，自动恢复已暂停\n"
+                            "请检查网络，或右键托盘「立即恢复」")
         # 倒计时结束（取消/失败/成功）都清掉窗口倒计时显示区
         if gui and state in ("reboot_cancelled", "reboot_fail", "success"):
             gui.clear_countdown()
@@ -854,6 +896,8 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
                 daily.increment("downs")
                 if tray:
                     tray.set_tooltip(daily.line())
+                    tray.notify("网络掉线，正在自动恢复\n"
+                                "（网卡翻转 → 等待重连 → 重启兜底）")
             if gui:
                 status_text = ("状态: %s\n暂停: %s\n最近探测: %s\n累计: %s\n%s" % (
                     "掉线（执行恢复中）" if is_down else
@@ -1057,7 +1101,7 @@ def main(argv=None) -> int:
               and nic_control._selftest() and reboot._selftest()
               and recovery._selftest() and _icon_selftest()
               and _dry_run_selftest() and _single_instance_selftest()
-              and daily_stats._selftest())
+              and _notify_selftest() and daily_stats._selftest())
         return 0 if ok else 1
 
     if args.diag_icon:
