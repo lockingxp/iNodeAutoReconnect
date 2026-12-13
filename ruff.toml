@@ -30,3 +30,8 @@ ignore = [
 # decrypt.py 的 Feistel 位操作、config.ini 校准坐标等采用经过实测确认的
 # 紧凑布局；ruff format 会产生大量无功能收益的重排 diff，故 lint 强制、
 # format 参考。如需格式化，请单独运行 `ruff format` 并重新执行全部自测。
+
+[lint.per-file-ignores]
+# toast.py 内嵌 PowerShell 模板（WinRT 类型加载行是 PS 语法，无法按
+# Python 行宽拆行），对模板文件豁免行宽限制。
+"auto_reconnect/toast.py" = ["E501"]

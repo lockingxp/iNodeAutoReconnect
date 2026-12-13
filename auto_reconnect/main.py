@@ -41,6 +41,7 @@ import nic_control  # noqa: E402
 import reboot  # noqa: E402
 import reconnect  # noqa: E402
 import recovery  # noqa: E402
+import toast  # noqa: E402
 import win_gui  # noqa: E402
 
 LOG = logging.getLogger("inode.main")
@@ -555,14 +556,21 @@ class TrayController:
         except Exception as exc:  # noqa: BLE001
             LOG.debug("更新托盘提示失败: %s", exc)
 
-    def notify(self, message: str, title: str = "iNode 自动重连") -> None:
+    def notify(self, message: str, title: str = "iNode 自动重连",
+               duration: str = "short") -> None:
         """
-        弹系统气泡通知（Windows Toast/balloon）。
+        弹通知：优先 Win10 原生 Toast（PowerShell+WinRT，零依赖），
+        发送失败回退 pystray 气泡（Shell_NotifyIcon balloon）。
 
         仅在状态转换时调用（掉线沿/恢复成功/重启倒计时/取消/暂停），
-        退避重试等高频路径不打扰。图标未就绪或系统通知失败时静默跳过——
-        通知是增益通道，日志才是权威记录，不允许因通知异常影响主流程。
+        退避重试等高频路径不打扰。通知是增益通道，日志才是权威记录，
+        不允许因通知异常影响主流程。
         """
+        try:
+            if toast.notify_native(title, message, duration):
+                return
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug("原生 toast 异常（回退气泡）: %s", exc)
         if self.icon is None:
             return
         try:
@@ -822,7 +830,8 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
             elif state == "reboot_countdown":
                 tray.notify(
                     "将在 %d 秒后重启整机\n打开状态窗口或托盘菜单"
-                    "「取消重启倒计时」可中止" % int(countdown))
+                    "「取消重启倒计时」可中止" % int(countdown),
+                    duration="long")
             elif state == "reboot_cancelled":
                 tray.notify("已取消重启倒计时：%s" % msg[:60])
             elif state == "paused":
@@ -1101,7 +1110,8 @@ def main(argv=None) -> int:
               and nic_control._selftest() and reboot._selftest()
               and recovery._selftest() and _icon_selftest()
               and _dry_run_selftest() and _single_instance_selftest()
-              and _notify_selftest() and daily_stats._selftest())
+              and _notify_selftest() and daily_stats._selftest()
+              and toast._selftest())
         return 0 if ok else 1
 
     if args.diag_icon:
