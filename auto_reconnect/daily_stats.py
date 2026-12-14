@@ -128,16 +128,21 @@ class DailyStats:
             s["downs"], s["recoveries"], s["reboots"])
 
     def detail_text(self) -> str:
-        """近 7 天明细（多行文本，弹窗展示）。"""
+        """
+        近 7 天明细（多行文本，弹窗展示）。
+
+        列用制表符分隔：MessageBox 用比例字体，空格对齐不可靠（实测
+        「←今天」插在日期与数字之间导致数字列错位）。tab 会展开到
+        固定制表位；「今天/昨天」标记移到最后一列，不干扰数字列。
+        """
         with self._lock:
-            lines = ["日期            断网  恢复  重启"]
+            lines = ["日期\t断网\t恢复\t重启\t标记"]
             for i in range(DAYS_TO_KEEP):
                 key = self._day_key(i)
                 c = self._counts_for(key)
-                mark = "  ←今天" if i == 0 else ("  ←昨天" if i == 1 else "")
-                lines.append("%s%s   %d     %d     %d"
-                             % (key, mark, c["downs"], c["recoveries"],
-                                c["reboots"]))
+                mark = "今天" if i == 0 else ("昨天" if i == 1 else "")
+                lines.append("%s\t%d\t%d\t%d\t%s" % (
+                    key, c["downs"], c["recoveries"], c["reboots"], mark))
             return "\n".join(lines)
 
 
@@ -199,10 +204,13 @@ def _selftest() -> bool:
               and "2026-12-11" not in d5._days
               and "2026-12-14" in d5._days)
 
-        # 6) 明细文本：表头 + 7 行 + 今天/昨天标记
+        # 6) 明细文本：表头 + 7 行 + 制表位对齐 + 今天/昨天标记在末列
         txt = d5.detail_text()
-        check("近 7 天明细", txt.splitlines()[0].startswith("日期")
-              and len(txt.splitlines()) == 8 and "←今天" in txt)
+        rows = txt.splitlines()
+        check("近 7 天明细",
+              len(rows) == 8 and rows[0].startswith("日期\t")
+              and all(r.count("\t") == 4 for r in rows)
+              and rows[1].endswith("今天") and rows[2].endswith("昨天"))
 
         # 7) 非法字段/数量 no-op
         before = d5.snapshot()

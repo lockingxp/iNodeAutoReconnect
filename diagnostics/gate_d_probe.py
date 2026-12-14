@@ -174,12 +174,14 @@ def net_online(timeout: float = 3.0) -> bool:
 # ---------------------------------------------------------------------------
 # GUI 点击（恢复阶段 L2：复用 auto_reconnect 校准坐标与 win_input）
 # ---------------------------------------------------------------------------
-def load_gui_cfg() -> tuple[str, int, int]:
+def load_gui_cfg() -> tuple[str, int, int, int, int]:
     cfg = configparser.ConfigParser()
     cfg.read(AUTO_DIR / "config.ini", encoding="utf-8")
     return (cfg.get("gui", "title_keyword", fallback="iNode").strip(),
             cfg.getint("gui", "coord_x", fallback=166),
-            cfg.getint("gui", "coord_y", fallback=295))
+            cfg.getint("gui", "coord_y", fallback=295),
+            cfg.getint("gui", "disconnect_coord_x", fallback=242),
+            cfg.getint("gui", "disconnect_coord_y", fallback=295))
 
 
 def find_inode_window(title_kw: str):
@@ -211,9 +213,9 @@ def find_inode_window(title_kw: str):
     return max(hits, key=lambda h: (h[3] - h[1]) * (h[4] - h[2]))
 
 
-def click_connect() -> str:
-    """唤起 iNode 主窗口并点击「连接」按钮（coord 模式校准坐标）。"""
-    title_kw, cx, cy = load_gui_cfg()
+def click_button(label: str, cx: int, cy: int) -> str:
+    """唤起 iNode 主窗口并点击指定坐标的按钮（coord 模式校准坐标）。"""
+    title_kw = load_gui_cfg()[0]
     win = find_inode_window(title_kw)
     if not win:
         return "未找到 iNode 主窗口（标题含 %r）" % title_kw
@@ -227,9 +229,21 @@ def click_connect() -> str:
     x, y = rect.left + cx, rect.top + cy
     try:
         win_input.click_at(x, y)
-        return "已点击「连接」(%d, %d)" % (x, y)
+        return "已点击「%s」(%d, %d)" % (label, x, y)
     except Exception as exc:  # noqa: BLE001
         return "点击失败: %s（可手动点击）" % exc
+
+
+def click_connect() -> str:
+    """点击 iNode「连接」按钮（恢复路径）。"""
+    _, cx, cy, _dx, _dy = load_gui_cfg()
+    return click_button("连接", cx, cy)
+
+
+def click_disconnect() -> str:
+    """点击 iNode「断开」按钮（--gui-logout 制造正规下线未认证态）。"""
+    _, _cx, _cy, dx, dy = load_gui_cfg()
+    return click_button("断开", dx, dy)
 
 
 def probe_specific_url(url: str, timeout: float = 6.0) -> str:
@@ -331,7 +345,22 @@ def run(args: argparse.Namespace) -> int:
             return 0
 
     # ---- Phase 1 进入未认证态 ----
-    if args.nic_flip:
+    if args.gui_logout:
+        # 正规下线：点 iNode「断开」按钮 → Portal 会话经协议注销，
+        # 设备侧保留 Portal 服务器白名单（与 link-down 全局 ACL 阻断不同）
+        log("点击 iNode「断开」制造正规下线未认证态（2026-12-14 用户实证："
+            "此形态下网页认证可成功）")
+        log("GUI 断开: %s" % click_disconnect())
+        for _ in range(12):
+            if not net_online():
+                log("网络已断开（正规下线态），等待 2s 稳定")
+                time.sleep(2.0)
+                break
+            time.sleep(2.0)
+        else:
+            log("点击断开后 24s 网络仍通——可能未真正下线，中止（避免误判）")
+            return 2
+    elif args.nic_flip:
         nic_name = nic_control.choose_interface()
         log("网卡翻转制造 link-down 清 Portal 会话（实测退出 iNode 进程"
             "不会注销会话，2026-12-13 20:03 首跑结论）: %s" % nic_name)
@@ -409,7 +438,17 @@ def run(args: argparse.Namespace) -> int:
             with contextlib.suppress(OSError):
                 subprocess.Popen([exe], close_fds=True)
 
-    if not recovered and list_inode_procs():
+    if args.gui_logout and not recovered:
+        log("L1'': 正规下线态——点击 iNode「连接」恢复（用户实证可行）...")
+        log("L1'': %s" % click_connect())
+        for _ in range(12):
+            if net_online():
+                recovered = True
+                log("L1'': 点击连接后网络恢复")
+                break
+            time.sleep(5)
+
+    if not recovered and list_inode_procs() and not args.gui_logout:
         log("L1': iNode 进程仍在运行（网卡翻转模式），等待其自动重连（最多 30s）...")
         for _ in range(6):
             if net_online():
@@ -506,8 +545,9 @@ def _selftest() -> bool:
     check("net_online 返回 bool", isinstance(net_online(3.0), bool))
 
     # GUI 配置读取（校准值 2026-12-11）
-    kw, x, y = load_gui_cfg()
-    check("GUI 坐标读取", kw == "iNode" and x == 166 and y == 295)
+    kw, x, y, dx, dy = load_gui_cfg()
+    check("GUI 坐标读取", kw == "iNode" and x == 166 and y == 295
+          and dx == 242 and dy == 295)
 
     # 窗口枚举不抛异常（不点击）
     check("find_inode_window 不抛异常", find_inode_window("iNode") is None
@@ -540,6 +580,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--probe-url", metavar="URL",
                         help="针对性验证：未认证态下直接 GET 这个固定 Portal "
                              "登录页 URL，判断登录表单是否可达（只读，不提交凭据）")
+    parser.add_argument("--gui-logout", action="store_true",
+                        help="点 iNode「断开」按钮制造正规下线未认证态"
+                             "（Portal 协议注销、保留服务器白名单），"
+                             "与 --nic-flip 的全局 ACL 阻断对比")
     parser.add_argument("--manual-exit", action="store_true",
                         help="手动退出 iNode（默认自动结束进程）")
     parser.add_argument("--wait-exit", type=float, default=120.0,
