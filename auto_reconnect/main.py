@@ -36,6 +36,7 @@ sys.path.insert(0, str(BASE_DIR))
 import daily_stats  # noqa: E402
 import elevation  # noqa: E402
 import install_autostart  # noqa: E402
+import liveness  # noqa: E402
 import monitor  # noqa: E402
 import nic_control  # noqa: E402
 import portal_login  # noqa: E402
@@ -769,6 +770,17 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
                   / "daily_stats.json")
     daily = daily_stats.DailyStats(stats_path)
     LOG.info("今日统计: %s（%s）", daily.line(), stats_path)
+    # 存活保障：主循环心跳（供计划任务巡检判死）+ 反向守护（任务被删则告警）
+    heartbeat_path = (log_path.parent if log_path
+                      else app_dir() / "logs") / "heartbeat"
+    hb_stop = threading.Event()
+    threading.Thread(target=liveness.heartbeat_writer,
+                     args=(hb_stop, heartbeat_path),
+                     name="heartbeat", daemon=True).start()
+    if not liveness.task_exists():
+        LOG.warning("巡检计划任务缺失（%s）——进程被杀/挂起后将无人拉起，"
+                    "请重新部署（部署脚本会自动创建）",
+                    liveness.WATCHDOG_TASK_NAME)
     if tray:
         tray.stats_fn = daily.line
         tray.stats_yesterday_fn = daily.line_yesterday
@@ -1192,6 +1204,10 @@ def main(argv=None) -> int:
     p.add_argument("--dry-run", action="store_true",
                    help="强制 DRY_RUN：网卡翻转与整机重启只记日志不真实执行"
                         "（优先级高于 config.ini；默认真实执行）")
+    p.add_argument("--watchdog", action="store_true",
+                   help="单次存活巡检（计划任务每分钟唤起）：进程不在/心跳过期"
+                        "则拉起或重启，跑完即退。退出码 0=健康 1/2=已自愈"
+                        " 3=拉起失败需人工")
     p.add_argument(elevation.ELEVATED_FLAG, action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
 
@@ -1203,7 +1219,8 @@ def main(argv=None) -> int:
               and recovery._selftest() and _icon_selftest()
               and _dry_run_selftest() and _single_instance_selftest()
               and _notify_selftest() and daily_stats._selftest()
-              and toast._selftest() and portal_login._selftest())
+              and toast._selftest() and portal_login._selftest()
+              and liveness._selftest())
         return 0 if ok else 1
 
     if args.diag_icon:
@@ -1218,6 +1235,15 @@ def main(argv=None) -> int:
 
     if args.verify_bundle:
         return _verify_bundle(cfg)
+
+    # 存活巡检（--watchdog）：必须在单实例互斥之前——业务实例持有互斥体，
+    # 巡检者若被挡住就无法拉起。跑完即退，无常驻进程需要被保护。
+    if args.watchdog:
+        exe_path = Path(sys.executable) if getattr(sys, "frozen", False) \
+            else Path(sys.argv[0]).resolve()
+        hb = (log_path.parent / "heartbeat") if log_path \
+            else (app_dir() / "logs" / "heartbeat")
+        return liveness.run_watchdog_once(exe_path, hb)
 
     # 单实例保护：双实例会并发探测、双写日志、双份恢复序列（须在提权前拦截，
     # 否则双实例各自弹 UAC）

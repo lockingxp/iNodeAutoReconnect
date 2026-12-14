@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  iNode 自动重连存活巡检任务（由部署脚本以当前用户导入：
+  schtasks /create /tn iNodeAutoReconnectWatchdog /xml 本文件 /f）
+
+  设计要点（2026-12-15 调研）：
+  - LogonTrigger + 每分钟 TimeTrigger：登录即守护，之后每分钟巡检一次
+  - MultipleInstancesPolicy=IgnoreNew：防巡检者自身重复（schtasks 命令行
+    无此参数，必须 XML 导入）
+  - ExecutionTimeLimit=PT2M：单次巡检若卡死（如 tasklist 挂起），系统
+    2 分钟后回收，下一分钟触发自愈，防占位死锁
+  - 电池不停：笔记本场景也守护
+  - InteractiveToken：跑在用户会话（GUI 托盘程序必须可见桌面，
+    Session 0 服务方式会丢失托盘交互）
+-->
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>iNode 自动重连存活巡检：进程被杀或挂起（心跳超 180s）时自动拉起/重启。LastTaskResult=0x800710E0 属正常（实例在跑时触发被拒），不要「修复」它。</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+    <TimeTrigger>
+      <Repetition>
+        <Interval>PT1M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>C:\Program Files\iNodeAutoReconnect\iNodeAutoReconnect.exe</Command>
+      <Arguments>--watchdog</Arguments>
+    </Exec>
+  </Actions>
+</Task>
