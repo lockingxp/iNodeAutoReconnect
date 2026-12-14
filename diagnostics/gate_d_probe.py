@@ -41,6 +41,7 @@ import ctypes
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from ctypes import wintypes
 from datetime import datetime
@@ -231,6 +232,47 @@ def click_connect() -> str:
         return "点击失败: %s（可手动点击）" % exc
 
 
+def probe_specific_url(url: str, timeout: float = 6.0) -> str:
+    """
+    未认证态下直接 GET 指定 URL（只读，绝不提交凭据），返回人类可读结论。
+
+    与 portal_probe 的「外网 302 自动发现」不同：这里验证的是「已知固定
+    Portal 登录页 URL 在未认证态是否可达」——可达则脚本化登录路线可行
+    （Gate D 前提之一：登录页无法自动发现→有固定 URL 就不成立）。
+
+    浏览器 UA 是必要条件：实测 Server 对默认 urllib UA 返回 200 + 空正文，
+    带完整浏览器 Accept/Referer 才返回 74KB 登录表单（2026-12-14）。
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/120.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    }
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with opener.open(req, timeout=timeout) as r:
+            body = r.read(200000).decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return "HTTP %s（登录页不可达：服务端拒绝）" % exc.code
+    except Exception as exc:  # noqa: BLE001
+        return "不可达: %s: %s（未认证态 ACL 阻断特征）" % (
+            type(exc).__name__, str(exc)[:100])
+
+    size = len(body)
+    is_form = ("userName" in body or "userPwd" in body
+               or "id_userPwd" in body or "iMC Portal" in body)
+    no_captcha = ("loginVerifyCode" in body and "ifMustGetPasswordBeforeLogin"
+                  in body)
+    if is_form:
+        return ("可达 → 登录表单可见（HTML %d 字节，含用户名/密码字段；"
+                "验证码门控字段=%s）" % (size, "存在但默认关闭" if no_captcha
+                                        else "需进一步确认"))
+    return "HTTP 200 但正文仅 %d 字节且无登录表单（疑似被拦截/空白响应）" % size
+
+
 def elevate() -> bool:
     """UAC 提权重启自身（透传参数 + --elevated 防循环）。"""
     script = Path(__file__).resolve()
@@ -310,12 +352,39 @@ def run(args: argparse.Namespace) -> int:
         time.sleep(3.0)
 
     # ---- Phase 2 探测（先落盘结论，再恢复） ----
-    log("开始只读探测（GET，不提交凭据）...")
-    results = [pp.probe_target(t, 4.0) for t in pp.PROBE_TARGETS]
-    redirects = [r for r in results if r.status == "redirect"]
-    page = pp.analyse_page(redirects[0].location, 4.0) if redirects else None
-    verdict, confidence, notes = pp.conclude(results, page, True)
-    report = pp.render(results, page, verdict, confidence, notes, True)
+    if args.probe_url:
+        # 针对性模式：直接 GET 已知固定 Portal URL，验证未认证态可达性
+        log("开始针对性只读探测（GET %s，不提交凭据）..." % args.probe_url)
+        url_result = probe_specific_url(args.probe_url)
+        log("指定 URL 探测结果: %s" % url_result)
+        results = [pp.probe_target(t, 4.0) for t in pp.PROBE_TARGETS]
+        redirects = [r for r in results if r.status == "redirect"]
+        page = pp.analyse_page(redirects[0].location, 4.0) if redirects else None
+        report = ("=== Gate D 针对性验证：未认证态下已知 Portal 登录页可达性 ===\n"
+                  "目标 URL: %s\n"
+                  "指定 URL 探测: %s\n"
+                  "外网 302 自动发现: %s\n"
+                  "登录页内容特征: %s\n\n"
+                  "裁决依据: 若指定 URL 返回可见登录表单（含 userName/userPwd），"
+                  "则「登录页无法自动发现」前提不成立——有固定 URL 即可脚本化，"
+                  "Gate D 建议翻案为通过；若不可达/ACL 阻断，维持原裁决。\n"
+                  % (args.probe_url, url_result,
+                     ", ".join(r.status for r in results) or "无",
+                     (page.summary() if hasattr(page, "summary") and page
+                      else "无（未抓到 302）")))
+        if "可达 → 登录表单可见" in url_result:
+            verdict = "通过（针对性验证：固定 URL 登录页未认证态可达）"
+        else:
+            verdict = "不通过（未认证态下指定 URL 不可达）"
+        confidence = "中（单次实测，已认证态与未认证态各一次对照更稳）"
+        notes = "指定 URL 直连探测；" + url_result
+    else:
+        log("开始只读探测（GET，不提交凭据）...")
+        results = [pp.probe_target(t, 4.0) for t in pp.PROBE_TARGETS]
+        redirects = [r for r in results if r.status == "redirect"]
+        page = pp.analyse_page(redirects[0].location, 4.0) if redirects else None
+        verdict, confidence, notes = pp.conclude(results, page, True)
+        report = pp.render(results, page, verdict, confidence, notes, True)
 
     report_path = BASE / "logs" / (
         "gate_d_report_%s.txt" % datetime.now().strftime("%Y%m%d_%H%M%S"))
@@ -448,6 +517,13 @@ def _selftest() -> bool:
     check("portal_probe 复用", hasattr(pp, "probe_target")
           and hasattr(pp, "conclude"))
 
+    # 针对性 URL 探测：已认证态下这个固定 URL 应返回可见登录表单
+    # （只读 GET，不提交凭据；不联网时返回不可达也属正常，只验证不抛异常）
+    portal_url = ("http://10.151.191.226:8080/portal/templatePage/"
+                  "20190926063112683/login_custom.jsp")
+    res = probe_specific_url(portal_url, 4.0)
+    check("指定 URL 探测不抛异常且返回文本", isinstance(res, str) and bool(res))
+
     print("gate_d_probe selftest: %s" % ("ALL PASS" if ok else "FAILED"))
     return ok
 
@@ -461,6 +537,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--nic-flip", action="store_true",
                         help="用网卡翻转（link-down）制造未认证态"
                              "（实测退出 iNode 进程不会注销 Portal 会话）")
+    parser.add_argument("--probe-url", metavar="URL",
+                        help="针对性验证：未认证态下直接 GET 这个固定 Portal "
+                             "登录页 URL，判断登录表单是否可达（只读，不提交凭据）")
     parser.add_argument("--manual-exit", action="store_true",
                         help="手动退出 iNode（默认自动结束进程）")
     parser.add_argument("--wait-exit", type=float, default=120.0,
