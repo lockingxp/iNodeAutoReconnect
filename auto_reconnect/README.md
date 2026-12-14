@@ -78,6 +78,9 @@ python gui_probe.py --state --title iNode   :: 只读判定当前连接状态（
 | recovery | post_flip_probe_interval | 等待窗口内的探活间隔秒数（默认 5） |
 | recovery | nic_down_seconds | 网卡禁用保持秒数（默认 2，给链路 down 与会话老化留时间） |
 | recovery | startup_grace_seconds | 启动宽限期秒数（默认 120，宽限内只探测不触发恢复，防开机误判） |
+| portal | enabled | Portal 网页认证层开关（默认 true；只在确认掉线后触发，网络通时绝不动） |
+| portal | login_url | 固定登录页 URL（默认本机 iMC Portal 地址） |
+| portal | credential_source | 凭据来源（inode_config = 从 iNode 配置只读提取，无明文落盘） |
 | reconnect | wait_after_click | 每次点击后等待秒数（默认 20，可调 15-30） |
 | reconnect | backoff_base/max | 退避基数与上限；**单位是一轮完整恢复序列** |
 | reconnect | max_fail | 连续失败多少轮后暂停（默认 5，防账号锁定） |
@@ -138,7 +141,24 @@ PowerShell」（toast 来源名要求 AUMID 注册，本工具用 HKCU Run 自�
 
 ## 5. 重连序列
 
-1. 探测连续 2 次失败 → 判定掉线，写日志。
+### 自动主路径（`[recovery] enabled = true`，默认）
+
+探测连续 2 次失败 → 判定掉线 → 进入 `RecoveryOrchestrator` 分层恢复（日志带 `[rec-NNN]` 会话 ID）：
+
+0. **Portal 网页认证（L0.5，`[portal] enabled`，默认开）**：**只在确认掉线后**触发，网络通时绝不动。
+   从 iNode 自身配置只读提取用户名（`portalUserName`）+ 解密密码（内存，不落盘、不进日志），
+   GET 登录页确认表单可见 → POST `/portal/pws?t=li`（base64 编码字段，无验证码）→ 外网探活确认。
+   适用「iNode 点断开后的正规下线态」（2026-12-14 用户实证可行）；link-down 全局 ACL 态下
+   Portal 服务器本身不可达（WinError 10065），此层自动跳过降级。DRY_RUN 下不提交凭据。
+1. **网卡翻转（L1）**：netsh disable/enable 制造 link-down 清 Portal 会话，
+   翻转后窗口内多次探活等 iNode 自动重连（默认 30s / 每 5s）。
+2. **整机重启（L2 兜底）**：应用内 180s 可取消倒计时（空闲门控 10min、每日≤2 次、
+   归零前网络复检），不用 `shutdown /t>0` 避免隐含 `/f`。
+3. 每层恢复成功即清零失败计数；全失败退避 30→60→120s，`max_fail` 轮后暂停转红。
+
+### 旧 GUI 点击引擎（`[recovery] enabled = false` 或人工兜底）
+
+以下描述旧 `ReconnectEngine`（托盘「立即恢复」在 recovery 关闭时走此路径）：
 2. 确保主界面可见：从托盘/iconic 状态用 `WM_SYSCOMMAND/SC_RESTORE` 恢复（实测有效），
    再 `SetForegroundWindow`；属主窗口类 `Qt5QWindowIcon` 被优先选中，避免误选工具提示小窗。
    找不到窗口则记录失败并通知，**不启动、不杀客户端进程**。

@@ -38,6 +38,7 @@ import elevation  # noqa: E402
 import install_autostart  # noqa: E402
 import monitor  # noqa: E402
 import nic_control  # noqa: E402
+import portal_login  # noqa: E402
 import reboot  # noqa: E402
 import reconnect  # noqa: E402
 import recovery  # noqa: E402
@@ -817,6 +818,44 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
             dry_run=dry_run,
         )
 
+    def do_portal_login() -> portal_login.PortalResult:
+        """
+        Portal 网页认证（L0.5）：只在序列内掉线时调用，天然门控「网络通不动」。
+
+        DRY_RUN 下只记日志不 POST；凭据从 iNode 配置内存读取，不落盘。
+        """
+        if dry_run:
+            LOG.info("[DRY_RUN] Portal 网页认证跳过（不提交凭据）")
+            return portal_login.PortalResult(False, "DRY_RUN 跳过")
+        url = cfg.get("portal", "login_url",
+                      fallback=portal_login.DEFAULT_LOGIN_URL).strip()
+        ok, msg, fields = portal_login.fetch_login_page(url)
+        if not ok:
+            return portal_login.PortalResult(False, "登录页不可达: %s" % msg)
+        LOG.info("Portal 登录页可达: %s", msg)
+        user, pwd = portal_login.load_credentials()
+        if not user or not pwd:
+            return portal_login.PortalResult(False, "iNode 凭据读取失败")
+        LOG.info("已从 iNode 配置读取凭据（用户名=%s，密码不落日志）", user)
+        result = portal_login.login(url, user, pwd, fields)
+        if not result.success:
+            return result
+        # 探活确认（POST 200 不等于真上线，必须外网验证）
+        timeout = cfg.getfloat("portal", "verify_timeout", fallback=12.0)
+        interval = cfg.getfloat("portal", "verify_interval", fallback=2.0)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if mon.probe().online:
+                return portal_login.PortalResult(True, "网页认证成功且外网恢复")
+            time.sleep(interval)
+        return portal_login.PortalResult(False, "POST 已发但外网未恢复: %s"
+                                         % result.reason)
+
+    portal_enabled = (cfg.getboolean("portal", "enabled", fallback=True)
+                      and recovery_enabled)
+    LOG.info("Portal 网页认证层: %s（正规下线态可行，link-down 态不可行）",
+             "启用" if portal_enabled else "关闭")
+
     rec = recovery.RecoveryOrchestrator(
         probe_fn=lambda: mon.probe().online,
         nic_flip_fn=do_nic_flip,
@@ -829,6 +868,7 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
             "recovery", "post_flip_wait_seconds", fallback=30.0),
         post_flip_probe_interval=cfg.getfloat(
             "recovery", "post_flip_probe_interval", fallback=5.0),
+        portal_login_fn=do_portal_login if portal_enabled else None,
     )
 
     # 旧引擎保留作人工兜底（托盘菜单仍可走 GUI 点击）
@@ -853,7 +893,7 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
             if state in ("click1", "wait1", "click2", "wait2",
                          "disconnect", "disconnect_result", "wait_disconnect",
                          "stale_retry", "path", "nic_flip", "nic_flip_fail",
-                         "reboot_countdown", "backoff"):
+                         "reboot_countdown", "backoff", "portal_login"):
                 tray.set_state("yellow")
             elif state in ("success", "state"):
                 tray.set_state("green")
@@ -1150,7 +1190,7 @@ def main(argv=None) -> int:
               and recovery._selftest() and _icon_selftest()
               and _dry_run_selftest() and _single_instance_selftest()
               and _notify_selftest() and daily_stats._selftest()
-              and toast._selftest())
+              and toast._selftest() and portal_login._selftest())
         return 0 if ok else 1
 
     if args.diag_icon:

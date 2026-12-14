@@ -33,6 +33,7 @@ class RecoveryOutcome:
     steps: list[str] = field(default_factory=list)
     nic_flip_attempted: bool = False
     reboot_attempted: bool = False
+    portal_attempted: bool = False
     cancelled: bool = False
     fail_count: int = 0
     backoff_delay: float = 0.0
@@ -54,6 +55,7 @@ class RecoveryOrchestrator:
         max_fail: int = 5,
         post_flip_wait_seconds: float = 30.0,
         post_flip_probe_interval: float = 5.0,
+        portal_login_fn: Callable[[], object] | None = None,
     ) -> None:
         self.probe_fn = probe_fn
         self.nic_flip_fn = nic_flip_fn
@@ -66,6 +68,8 @@ class RecoveryOrchestrator:
         # 窗口内多次探活，能自动恢复就不进重启倒计时。
         self.post_flip_wait_seconds = max(0.0, float(post_flip_wait_seconds))
         self.post_flip_probe_interval = max(1.0, float(post_flip_probe_interval))
+        # Portal 网页认证（L0.5，在网卡翻转之前）。None=未启用。
+        self.portal_login_fn = portal_login_fn
         self.fail_count = 0
         self.paused = False
         self._lock = threading.Lock()
@@ -111,9 +115,13 @@ class RecoveryOrchestrator:
         try:
             out = self._run_locked(hook)
             out.session_id = self._session_id
+            # Portal 层尝试过但后续降级到其他层时，各分支 Outcome 不带
+            # portal 标记；steps 是权威记录，在这里统一补齐。
+            if "portal_login" in out.steps:
+                out.portal_attempted = True
             LOG.info(
                 "[%s] SUMMARY: result=%s reason=\"%s\" steps=%s duration=%.1fs"
-                " nic_flip=%s reboot=%s",
+                " nic_flip=%s reboot=%s portal=%s",
                 self._session_id,
                 "SUCCESS" if out.success else "FAIL",
                 out.reason,
@@ -121,6 +129,7 @@ class RecoveryOrchestrator:
                 time.monotonic() - t0,
                 "executed" if out.nic_flip_attempted else "skipped",
                 "executed" if out.reboot_attempted else "skipped",
+                "executed" if out.portal_attempted else "skipped",
                 extra={"session": self._session_id},
             )
             return out
@@ -137,6 +146,22 @@ class RecoveryOrchestrator:
         if self._safe_probe():
             self._emit(hook, "success", "进入序列前网络已恢复", steps)
             return self._success(steps, "自愈")
+
+        # 第 0.5 层：Portal 网页认证（正规下线态可行，2026-12-14 实证）。
+        # 只在进入序列时仍掉线才会走到这里，天然门控「网络通时绝不动」。
+        if self.portal_login_fn is not None:
+            self._emit(hook, "portal_login", "Portal 网页认证（正规下线态）", steps)
+            try:
+                pres = self.portal_login_fn()
+                portal_ok = bool(getattr(pres, "success", False))
+                portal_reason = str(getattr(pres, "reason", ""))
+            except Exception as exc:  # noqa: BLE001
+                portal_ok, portal_reason = False, "Portal 异常: %s" % type(exc).__name__
+            if portal_ok:
+                self._emit(hook, "success",
+                           "Portal 网页认证成功: %s" % portal_reason, steps)
+                return self._success(steps, "Portal 网页认证恢复", portal=True)
+            self._emit(hook, "portal_login_fail", portal_reason, steps)
 
         # 第一层：网卡翻转（Portal link-down 清会话）
         self._emit(hook, "nic_flip", "执行网卡翻转（轻量 link-down）", steps)
@@ -210,9 +235,13 @@ class RecoveryOrchestrator:
             return False
 
     def _success(self, steps: list[str], reason: str,
-                 nic_flip: bool = False, reboot: bool = False) -> RecoveryOutcome:
+                 nic_flip: bool = False, reboot: bool = False,
+                 portal: bool = False) -> RecoveryOutcome:
         self.fail_count = 0
-        return RecoveryOutcome(True, reason, steps, nic_flip, reboot, False, 0, 0.0)
+        return RecoveryOutcome(True, reason, steps,
+                               nic_flip_attempted=nic_flip,
+                               reboot_attempted=reboot,
+                               portal_attempted=portal)
 
     def _failure(self, hook: Hook | None, steps: list[str], reason: str,
                  nic_flip: bool = False, reboot: bool = False) -> RecoveryOutcome:
@@ -225,8 +254,11 @@ class RecoveryOrchestrator:
             self.paused = True
             self._emit(hook, "paused",
                        "连续失败达上限 %d，暂停自动恢复" % self.max_fail, steps)
-        return RecoveryOutcome(False, reason, steps, nic_flip, reboot, False,
-                                self.fail_count, delay, paused)
+        return RecoveryOutcome(False, reason, steps,
+                               nic_flip_attempted=nic_flip,
+                               reboot_attempted=reboot,
+                               fail_count=self.fail_count,
+                               backoff_delay=delay, paused=paused)
 
 
 def _selftest() -> bool:
@@ -315,6 +347,35 @@ def _selftest() -> bool:
     r = o.run_sequence()
     check("窗口 0 直接进重启", r.success and r.reboot_attempted
           and probe_n["n"] == 1)  # 仅进入序列那 1 次
+
+    # 2e) Portal 网页认证成功 → 不翻网卡不重启
+    from types import SimpleNamespace
+
+    flips0 = {"n": 0}
+
+    def _flip_count() -> tuple[bool, str]:
+        flips0["n"] += 1
+        return (True, "ok")
+
+    o = RecoveryOrchestrator(
+        probe_fn=lambda: False,
+        nic_flip_fn=_flip_count,
+        reboot_fn=lambda: None, wait_fn=no_wait,
+        portal_login_fn=lambda: SimpleNamespace(success=True, reason="上线成功"))
+    r = o.run_sequence()
+    check("Portal 成功短路", r.success and r.portal_attempted
+          and flips0["n"] == 0 and "Portal" in r.reason)
+
+    # 2f) Portal 失败 → 降级到网卡翻转/重启
+    o = RecoveryOrchestrator(
+        probe_fn=lambda: False,
+        nic_flip_fn=lambda: (False, "跳过"),
+        reboot_fn=lambda: RebootOutcome(True, "idle", "重启成功"),
+        wait_fn=no_wait,
+        portal_login_fn=lambda: SimpleNamespace(success=False, reason="已在线"))
+    r = o.run_sequence()
+    check("Portal 失败降级", r.success and r.portal_attempted
+          and r.reboot_attempted)
 
     # 3) 翻转无效 → 重启取消
     from reboot import STATE_COOLDOWN
