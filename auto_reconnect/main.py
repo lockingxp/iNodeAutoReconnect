@@ -818,15 +818,23 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
             dry_run=dry_run,
         )
 
+    portal_credential_ok = True  # 凭据类错误（630xx）后置 False，停止重试防锁号
+
     def do_portal_login() -> portal_login.PortalResult:
         """
         Portal 网页认证（L0.5）：只在序列内掉线时调用，天然门控「网络通不动」。
 
         DRY_RUN 下只记日志不 POST；凭据从 iNode 配置内存读取，不落盘。
         """
+        nonlocal portal_credential_ok
         if dry_run:
             LOG.info("[DRY_RUN] Portal 网页认证跳过（不提交凭据）")
             return portal_login.PortalResult(False, "DRY_RUN 跳过")
+        if not portal_credential_ok:
+            # 参照同路线项目教训：凭据错误反复 POST 会触发账号锁定，
+            # 停止网页认证层（重启进程可重新加载凭据再试）
+            return portal_login.PortalResult(
+                False, "凭据已失效（630xx），网页认证层已停止", fatal=True)
         url = cfg.get("portal", "login_url",
                       fallback=portal_login.DEFAULT_LOGIN_URL).strip()
         ok, msg, fields = portal_login.fetch_login_page(url)
@@ -838,6 +846,11 @@ def run_daemon(cfg: configparser.ConfigParser, tray: TrayController | None,
             return portal_login.PortalResult(False, "iNode 凭据读取失败")
         LOG.info("已从 iNode 配置读取凭据（用户名=%s，密码不落日志）", user)
         result = portal_login.login(url, user, pwd, fields)
+        if result.fatal:
+            portal_credential_ok = False
+            LOG.error("Portal 凭据/权限错误，停止网页认证层防账号锁定: %s",
+                      result.reason)
+            return result
         if not result.success:
             return result
         # 探活确认（POST 200 不等于真上线，必须外网验证）

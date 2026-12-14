@@ -7,13 +7,18 @@ iMC Portal 网页认证客户端（零第三方依赖，标准库 urllib）。
   - 网卡翻转 link-down 形态下 Portal 服务器被全局 ACL 阻断（WinError
     10065），网页认证不可行——本模块不负责那类断网。
 
-技术要素（只读分析 login_custom.jsp + common.js 得到）：
+技术要素（只读分析 login_custom.jsp + common.js，并参照同路线开源项目实测）：
   - 登录端点：POST /portal/pws?t=li，data=$("#form1").serializeArray()
   - 字段：userName / userPwd（前端 base64 编码）、serviceType、customPageId=104、
     pwdMode=0、portalProxyIP/Port、dcPwdNeedEncrypt=1、appRootUrl 等隐藏字段
   - 用户名/密码编码：imc_portal_function_base64 = 标准 base64
   - 无验证码（loginVerifyCode 空、ifMustGetPasswordBeforeLogin=false）
-  - 成功响应：JSON（含 portalLink），随后跳 /portal/page/afterLogin.jsp
+  - 请求需带 Cookie: hello1=<用户名>; hello2=false; i_p_c_op=false;
+    i_p_c_un=<用户名>（页面 JS 写入；参照项目 Shell-H3C-Portal 实测必需）
+  - 响应体 = base64( urlencode( JSON ) )（JNU_ZH_Network 抓包实证）：
+    errorNumber=1 成功；=7 失败，看 portServIncludeFailedCode：
+    63018 用户不存在 / 63032 密码错等凭据类错误码必须停止重试，反复 POST
+    会触发账号锁定
 
 安全边界：
   - 凭据来自 iNode 自身配置（portalUserName + 解密密码），运行时内存读取，
@@ -46,6 +51,42 @@ class PortalResult:
     success: bool
     reason: str
     detail: str = ""
+    # 凭据/权限类错误（630xx）：必须停止重试，反复 POST 会触发账号锁定
+    fatal: bool = False
+    # 设备侧会话仍在线（errorNumber=7 + portServErrorCode=1「设备拒绝请求」）
+    already_online: bool = False
+
+
+# 凭据/权限类错误码（参照 Shell-H3C-Portal 白名单 + JNU_ZH_Network 实测：
+# 63018 用户不存在/无权限、63032 密码错、其余为同类凭据错误）。
+# 出现即应停止网页认证重试，防止账号锁定。
+FATAL_ERROR_CODES = {
+    "63013", "63015", "63018", "63025", "63026", "63031", "63032",
+    "63073", "63100",
+}
+
+
+def _decode_pws_response(resp: str) -> dict:
+    """
+    解析 /portal/pws 响应体：base64 → urldecode → JSON。
+
+    同路线项目（JNU_ZH_Network / Shell-H3C-Portal）抓包实证：响应是
+    base64 包裹的 URL-encoded JSON。部分场景可能直接返回 JSON 或空。
+    """
+    text = resp.strip()
+    if not text:
+        return {}
+    if not text.startswith("{") and re.fullmatch(r"[A-Za-z0-9+/=]+", text):
+        try:
+            text = urllib.parse.unquote(
+                base64.b64decode(text).decode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001
+            return {}
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else {}
+    except (ValueError, TypeError):
+        return {}
 
 
 def _opener():
@@ -117,12 +158,16 @@ def login(url: str, username: str, password: str,
     parsed = urllib.parse.urlparse(url)
     origin = "%s://%s" % (parsed.scheme, parsed.netloc)
     post_url = origin + "/portal/pws?t=li"
+    # 页面 JS 写入的 Cookie（参照项目实测：缺失会导致空响应/认证异常）
+    quoted_user = urllib.parse.quote(username)
     headers = {
         "User-Agent": BROWSER_UA,
         "Accept": "*/*",
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
         "Referer": url,
         "X-Requested-With": "XMLHttpRequest",
+        "Cookie": ("hello1=%s; hello2=false; i_p_c_op=false; i_p_c_un=%s"
+                   % (quoted_user, quoted_user)),
     }
     data = dict(fields or {})
     data.update({
@@ -144,18 +189,31 @@ def login(url: str, username: str, password: str,
 
     if status != 200:
         return PortalResult(False, "HTTP %s" % status)
-    # 成功时页面 JS 解析 JSON：result/portalLink 等；失败多为错误文本/JSON
-    reason = "已提交（HTTP 200，需外网探活确认）"
-    try:
-        obj = json.loads(resp)
-        if isinstance(obj, dict):
-            for key in ("result", "resultCode", "errorCode", "message", "reason"):
-                if key in obj:
-                    reason = "%s=%s" % (key, str(obj[key])[:80])
-                    break
-    except (ValueError, TypeError):
-        reason = resp[:120] if resp.strip() else reason
-    return PortalResult(True, reason, "POST %s" % post_url)
+    if not resp.strip():
+        # 实测已认证态重复登录返回 HTTP 200 + 空正文（设备侧会话仍在）
+        return PortalResult(True, "空响应（可能已在线），需外网探活确认",
+                            already_online=True)
+    obj = _decode_pws_response(resp)
+    if not obj:
+        # 响应非预期（非 base64-JSON）：交给外网探活裁决
+        return PortalResult(True, "响应不可解析（%s），需外网探活确认"
+                            % resp[:60])
+    err = str(obj.get("errorNumber", ""))
+    if err == "1":
+        return PortalResult(True, "认证成功（errorNumber=1）", "POST %s" % post_url)
+    code = str(obj.get("portServIncludeFailedCode")
+               or obj.get("portServErrorCode") or "")
+    desc = str(obj.get("portServIncludeFailedReason")
+               or obj.get("portServErrorCodeDesc") or "")
+    if code == "1" or "拒绝" in desc:
+        return PortalResult(True, "已在线（%s）" % (desc or "设备拒绝重复登录"),
+                            already_online=True)
+    if code in FATAL_ERROR_CODES:
+        return PortalResult(False, "凭据/权限错误 %s: %s" % (code, desc[:60]),
+                            fatal=True)
+    if code == "63027":
+        return PortalResult(False, "当前时段不允许上网（63027），降级其他恢复层")
+    return PortalResult(False, "认证失败 %s: %s" % (code or err, desc[:60]))
 
 
 def load_credentials(config_path: Path | None = None) -> tuple[str, str]:
@@ -206,6 +264,20 @@ def _selftest() -> bool:
         ok = ok and cond
 
     check("base64 编码等价", _b64("abc") == "YWJj")
+
+    # 响应解码链：base64(urlencode(json))（同路线项目抓包实证格式）
+    good = urllib.parse.quote('{"errorNumber":"1","heartBeatCyc":60000}')
+    check("响应解码成功态", _decode_pws_response(
+        base64.b64encode(good.encode()).decode()).get("errorNumber") == "1")
+    bad = urllib.parse.quote(
+        '{"portServIncludeFailedCode":"63032",'
+        '"portServIncludeFailedReason":"E63032:密码错误","errorNumber":"7"}')
+    check("响应解码错误态", _decode_pws_response(
+        base64.b64encode(bad.encode()).decode()).get("errorNumber") == "7")
+    check("解码容错（空/非base64）", _decode_pws_response("") == {}
+          and _decode_pws_response("<html>err</html>") == {})
+
+    # 错误码分类：凭据错误必须 fatal（防锁号）
     ok_page, msg, fields = fetch_login_page(DEFAULT_LOGIN_URL, 4.0)
     check("登录页只读抓取", isinstance(ok_page, bool) and bool(msg))
     if ok_page:
@@ -213,6 +285,13 @@ def _selftest() -> bool:
               and fields.get("dcPwdNeedEncrypt") == "1")
     user, pwd = load_credentials()
     check("凭据只读加载不抛异常", isinstance(user, str) and isinstance(pwd, str))
+    if ok_page and user and pwd:
+        # 真实登录请求：正确凭据（可能成功/已在线），验证 Cookie+解码链路无异常
+        r = login(DEFAULT_LOGIN_URL, user, pwd, fields)
+        check("真实登录链路（不打印凭据）",
+              isinstance(r.success, bool) and isinstance(r.fatal, bool)
+              and not r.fatal)
+        print("      ↳ 真实登录返回: %s" % r.reason)
 
     print("portal_login selftest: %s" % ("ALL PASS" if ok else "FAILED"))
     return ok
